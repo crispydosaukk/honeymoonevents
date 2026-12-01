@@ -25,7 +25,10 @@ import { getKidsPriceFromList } from '@/utils/kidsPricing';
 // ─── TYPES ───────────────────────────────────────────────────────────────────
 
 type BookingStatus =
-  | 'new_enquiry' | 'menu_sent' | 'menu_selected' | 'deposit_pending' | 'deposit_confirmed' | 'event_scheduled' | 'event_completed' | 'final_invoice_sent' | 'final_payment_received' | 'completed' | 'cancelled';
+  | 'new_enquiry' | 'menu_sent' | 'menu_selected' | 'deposit_pending' | 'deposit_confirmed' | 'event_scheduled' | 'event_completed' | 'final_invoice_sent' | 'final_payment_received' | 'completed' | 'cancellation_pending' | 'cancelled';
+
+type CancellationRefundStatus = 'pending_refund' | 'refunded' | 'partially_refunded' | 'forfeited' | 'no_payment';
+type CancellationApprovalStatus = 'pending' | 'approved' | 'rejected';
 
 interface ExtraCharge {
   label: string;
@@ -104,12 +107,28 @@ interface Booking {
   cancellationDetails?: {
     cancelledAt: string;
     cancelledBy?: string;
+    requestedAt?: string;
+    requestedBy?: string;
+    previousStatus?: BookingStatus;
     reason: string;
     customReason?: string;
     advancePaid: number;
     depositPaid?: boolean;
     depositMethod?: string;
+    totalPaid?: number;
+    refundStatus?: CancellationRefundStatus;
+    refundAmount?: number;
+    forfeitedAmount?: number;
+    refundMethod?: string;
+    refundReference?: string;
+    refundedAt?: string;
     notes?: string;
+    approvalStatus?: CancellationApprovalStatus;
+    approvedBy?: string;
+    approvedAt?: string;
+    rejectedBy?: string;
+    rejectedAt?: string;
+    approvalNotes?: string;
   };
   enquiryDate: string;
   updatedAt?: string;
@@ -154,6 +173,7 @@ const STATUS_LABELS: Record<BookingStatus, string> = {
   final_invoice_sent: 'Final Invoice Sent',
   final_payment_received: 'Final Payment Received',
   completed: 'Completed',
+  cancellation_pending: 'Cancellation Pending',
   cancelled: 'Cancelled',
 };
 
@@ -168,6 +188,7 @@ const STATUS_COLORS: Record<BookingStatus, string> = {
   final_invoice_sent: 'bg-yellow-50 text-yellow-700 border border-yellow-200',
   final_payment_received: 'bg-lime-50 text-lime-700 border border-lime-200',
   completed: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+  cancellation_pending: 'bg-orange-50 text-orange-800 border border-orange-300',
   cancelled: 'bg-rose-50 text-rose-700 border border-rose-200',
 };
 
@@ -182,6 +203,7 @@ const STATUS_DOT: Record<BookingStatus, string> = {
   final_invoice_sent: 'bg-yellow-500',
   final_payment_received: 'bg-lime-500',
   completed: 'bg-emerald-500',
+  cancellation_pending: 'bg-orange-500',
   cancelled: 'bg-rose-500',
 };
 
@@ -309,7 +331,7 @@ function buildWhatsAppLink(phone: string, message: string) {
   return `https://wa.me/${cleaned}?text=${encodeURIComponent(message)}`;
 }
 
-type AdminTab = 'overview' | 'enquiries' | 'bookings' | 'manual_booking' | 'calendar' | 'customers' | 'payments' | 'menus' | 'history' | 'settings' | 'access' | 'discount_approvals' | 'tracker';
+type AdminTab = 'overview' | 'enquiries' | 'bookings' | 'manual_booking' | 'calendar' | 'customers' | 'payments' | 'menus' | 'history' | 'settings' | 'access' | 'discount_approvals' | 'cancellation_approvals' | 'tracker';
 
 // ─── COMPONENT ────────────────────────────────────────────────────────────────
 
@@ -408,6 +430,8 @@ export default function AdminPage() {
   const [isEditingSecDeposit, setIsEditingSecDeposit] = useState(false);
   const [editSecDepositValue, setEditSecDepositValue] = useState<string>('');
   const [discountTab, setDiscountTab] = useState<'pending' | 'history'>('pending');
+  const [cancellationApprovalTab, setCancellationApprovalTab] = useState<'pending' | 'history'>('pending');
+  const [historyFilterStatus, setHistoryFilterStatus] = useState<'all' | 'completed' | 'cancelled'>('all');
   const [trackingBookingId, setTrackingBookingId] = useState<string>('');
   const [trackerSearch, setTrackerSearch] = useState<string>('');
   const [depositPaymentMethod, setDepositPaymentMethod] = useState<string>('');
@@ -435,6 +459,11 @@ export default function AdminPage() {
   const [cancellationReason, setCancellationReason] = useState<string>('Client requested cancellation');
   const [cancellationCustomReason, setCancellationCustomReason] = useState<string>('');
   const [cancellationNotes, setCancellationNotes] = useState<string>('');
+  const [cancellationRefundStatus, setCancellationRefundStatus] = useState<CancellationRefundStatus>('refunded');
+  const [cancellationRefundAmount, setCancellationRefundAmount] = useState<string>('0');
+  const [cancellationRefundMethod, setCancellationRefundMethod] = useState<string>('Bank Transfer');
+  const [cancellationRefundRef, setCancellationRefundRef] = useState<string>('');
+  const [cancellationApprovalNotesMap, setCancellationApprovalNotesMap] = useState<Record<string, string>>({});
   const [isSubmittingCancellation, setIsSubmittingCancellation] = useState<boolean>(false);
 
   // Hall Hire Drawer Modal States
@@ -574,9 +603,11 @@ export default function AdminPage() {
           })(),
           updatedAt: data.updatedAt,
           createdAt: data.createdAt,
+          orderClosedAt: data.orderClosedAt,
         } as Booking;
       });
       setBookings(liveBookings);
+      setSelectedBooking((prev) => (prev ? liveBookings.find((b) => b.id === prev.id) || prev : null));
     });
     return () => unsubscribe();
   }, []);
@@ -1114,7 +1145,23 @@ Once you have completed the transfer, please send us a screenshot of the payment
   };
 
   const updateStatus = async (id: string, status: BookingStatus) => {
+    const currentBooking = bookings.find(b => b.id === id);
+    if (currentBooking && (currentBooking.status === 'cancellation_pending' || currentBooking.status === 'cancelled')) {
+      setCustomAlert({
+        message: 'Cannot change workflow stage while order is cancelled or awaiting Super Admin cancellation approval.',
+        type: 'error',
+      });
+      return;
+    }
+    if (status === 'cancelled' || status === 'cancellation_pending') {
+      if (currentBooking) handleOpenCancellationModal(currentBooking);
+      return;
+    }
+
     const extraUpdates: any = {};
+    if (status === 'deposit_confirmed') {
+      extraUpdates.depositPaid = true;
+    }
     if (status === 'completed' || status === 'final_payment_received') {
       extraUpdates.securityDepositRefunded = true;
       extraUpdates.securityDepositRefundedAt = new Date().toISOString();
@@ -1125,7 +1172,6 @@ Once you have completed the transfer, please send us a screenshot of the payment
     try {
       await setDoc(doc(db, 'booking_requests', id), { status, ...extraUpdates }, { merge: true });
       if (status !== 'new_enquiry') {
-        const currentBooking = bookings.find(b => b.id === id);
         if (currentBooking) {
           const bookingData = {
             ...currentBooking,
@@ -1146,7 +1192,7 @@ Once you have completed the transfer, please send us a screenshot of the payment
 
   const advanceStatus = async (booking: Booking) => {
     const idx = STATUS_FLOW.indexOf(booking.status);
-    if (idx < STATUS_FLOW.length - 1) {
+    if (idx >= 0 && idx < STATUS_FLOW.length - 1) {
       await updateStatus(booking.id, STATUS_FLOW[idx + 1]);
     }
   };
@@ -1165,7 +1211,7 @@ Once you have completed the transfer, please send us a screenshot of the payment
     const currentBooking = bookings.find(b => b.id === id);
     if (!currentBooking) return;
     const idx = STATUS_FLOW.indexOf(currentBooking.status);
-    if (idx < STATUS_FLOW.length - 1) {
+    if (idx >= 0 && idx < STATUS_FLOW.length - 1) {
       const nextStatus = STATUS_FLOW[idx + 1];
       await updateStatus(id, nextStatus);
     }
@@ -1745,62 +1791,314 @@ Once you have completed the transfer, please send us a screenshot of the payment
   // ─── CANCELLATION FLOW HANDLERS (MANUAL & WEBSITE BOOKING ORDERS) ───────────
   const handleOpenCancellationModal = (booking: Booking) => {
     setCancellationModalBooking(booking);
-    setCancellationReason('Client requested cancellation');
-    setCancellationCustomReason('');
-    setCancellationNotes('');
+    const paid = getBookingPaidSummary(booking);
+    const existing = booking.cancellationDetails;
+    const isActiveOrPending =
+      existing && (booking.status === 'cancellation_pending' || booking.status === 'cancelled');
+
+    if (isActiveOrPending && existing) {
+      const presetReasons = [
+        'Client requested cancellation',
+        'Change of event plans / personal reasons',
+        'Event postponed indefinitely',
+        'Budget / Financial constraints',
+        'Scheduling / Venue capacity conflict',
+        'Medical / Emergency circumstances',
+      ];
+      if (presetReasons.includes(existing.reason)) {
+        setCancellationReason(existing.reason);
+        setCancellationCustomReason('');
+      } else {
+        setCancellationReason('Other');
+        setCancellationCustomReason(existing.customReason || existing.reason || '');
+      }
+      setCancellationNotes(existing.notes || '');
+      const defaultRefStatus: CancellationRefundStatus =
+        existing.refundStatus || (paid.totalPaid > 0 ? 'refunded' : 'no_payment');
+      setCancellationRefundStatus(defaultRefStatus);
+      setCancellationRefundAmount(
+        existing.refundAmount !== undefined
+          ? String(existing.refundAmount)
+          : String(paid.totalPaid)
+      );
+      setCancellationRefundMethod(
+        existing.refundMethod ||
+          (booking.paymentMethodDeposit ? booking.paymentMethodDeposit.replace('Paid by ', '') : 'Bank Transfer')
+      );
+      setCancellationRefundRef(existing.refundReference || '');
+    } else {
+      setCancellationReason('Client requested cancellation');
+      setCancellationCustomReason('');
+      setCancellationNotes('');
+      if (paid.totalPaid > 0) {
+        setCancellationRefundStatus('refunded');
+        setCancellationRefundAmount(String(paid.totalPaid));
+        setCancellationRefundMethod(
+          booking.paymentMethodDeposit ? booking.paymentMethodDeposit.replace('Paid by ', '') : 'Bank Transfer'
+        );
+      } else {
+        setCancellationRefundStatus('no_payment');
+        setCancellationRefundAmount('0');
+        setCancellationRefundMethod('N/A - No Payment');
+      }
+      setCancellationRefundRef('');
+    }
   };
 
-  const handleConfirmCancellation = async () => {
+  const handleConfirmCancellation = async (approveImmediately: boolean = false) => {
     if (!cancellationModalBooking) return;
+    if (!cancellationNotes.trim()) {
+      setCustomAlert({ message: 'Please mention cancellation / refund notes before submitting.', type: 'error' });
+      return;
+    }
+    if (cancellationReason === 'Other' && !cancellationCustomReason.trim()) {
+      setCustomAlert({ message: 'Please specify the custom cancellation reason.', type: 'error' });
+      return;
+    }
+
     setIsSubmittingCancellation(true);
     try {
-      const depositAmt = cancellationModalBooking.deposit || 0;
-      const cancellationPayload = {
-        cancelledAt: new Date().toISOString(),
-        cancelledBy: currentUser?.name || 'Administrator',
-        reason: cancellationReason === 'Other' ? (cancellationCustomReason.trim() || 'Other') : cancellationReason,
+      const nowIso = new Date().toISOString();
+      const paidSummary = getBookingPaidSummary(cancellationModalBooking);
+      const totalPaid = paidSummary.totalPaid;
+      const depositAmt = paidSummary.depositAmt;
+      const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
+      const shouldCloseImmediately = isSuperAdmin && approveImmediately;
+
+      let resolvedRefundAmt = Math.max(0, Math.min(totalPaid, parseFloat(cancellationRefundAmount) || 0));
+      if (cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment') {
+        resolvedRefundAmt = 0;
+      } else if (cancellationRefundStatus === 'refunded') {
+        resolvedRefundAmt = totalPaid;
+      }
+      const forfeitedAmount = Math.max(0, totalPaid - resolvedRefundAmt);
+
+      const previousStatus: BookingStatus =
+        cancellationModalBooking.status === 'cancellation_pending'
+          ? cancellationModalBooking.cancellationDetails?.previousStatus || 'deposit_confirmed'
+          : cancellationModalBooking.status === 'cancelled'
+          ? cancellationModalBooking.cancellationDetails?.previousStatus || 'deposit_confirmed'
+          : cancellationModalBooking.status;
+
+      const requesterName = currentUser?.name || currentUser?.email || 'Administrator';
+      const newStatus: BookingStatus = shouldCloseImmediately ? 'cancelled' : 'cancellation_pending';
+
+      const cancellationPayload: NonNullable<Booking['cancellationDetails']> = {
+        cancelledAt: shouldCloseImmediately
+          ? nowIso
+          : cancellationModalBooking.cancellationDetails?.cancelledAt || nowIso,
+        cancelledBy: requesterName,
+        requestedAt: cancellationModalBooking.cancellationDetails?.requestedAt || nowIso,
+        requestedBy: cancellationModalBooking.cancellationDetails?.requestedBy || requesterName,
+        previousStatus,
+        reason:
+          cancellationReason === 'Other'
+            ? cancellationCustomReason.trim() || 'Other'
+            : cancellationReason,
         customReason: cancellationCustomReason.trim(),
         advancePaid: depositAmt,
-        depositPaid: cancellationModalBooking.depositPaid,
+        depositPaid: paidSummary.isDepositPaid,
         depositMethod: cancellationModalBooking.paymentMethodDeposit || 'N/A',
+        totalPaid,
+        refundStatus: cancellationRefundStatus,
+        refundAmount: resolvedRefundAmt,
+        forfeitedAmount,
+        refundMethod:
+          cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment'
+            ? 'N/A'
+            : cancellationRefundMethod,
+        refundReference: cancellationRefundRef.trim(),
+        refundedAt:
+          cancellationRefundStatus === 'refunded' || cancellationRefundStatus === 'partially_refunded'
+            ? nowIso
+            : undefined,
         notes: cancellationNotes.trim(),
+        approvalStatus: shouldCloseImmediately ? 'approved' : 'pending',
+        approvedBy: shouldCloseImmediately ? requesterName : undefined,
+        approvedAt: shouldCloseImmediately ? nowIso : undefined,
       };
 
+      const cleanPayload = Object.fromEntries(
+        Object.entries(cancellationPayload).filter(([_, v]) => v !== undefined)
+      ) as NonNullable<Booking['cancellationDetails']>;
+
       const bookingId = cancellationModalBooking.id;
+      const secDepositUpdates: any = {};
+      if (shouldCloseImmediately && cancellationModalBooking.securityDeposit && cancellationModalBooking.securityDeposit > 0) {
+        secDepositUpdates.securityDepositRefunded = cancellationRefundStatus === 'refunded' || resolvedRefundAmt >= cancellationModalBooking.securityDeposit;
+        if (secDepositUpdates.securityDepositRefunded) {
+          secDepositUpdates.securityDepositRefundedAt = nowIso;
+          secDepositUpdates.securityDepositRefundMethod = cleanPayload.refundMethod || 'Bank Transfer';
+        }
+      }
 
-      await setDoc(doc(db, 'booking_requests', bookingId), {
-        status: 'cancelled',
-        cancellationDetails: cancellationPayload,
-        updatedAt: new Date().toISOString(),
-      }, { merge: true });
+      const firestoreUpdates: any = {
+        status: newStatus,
+        cancellationDetails: cleanPayload,
+        ...secDepositUpdates,
+        updatedAt: nowIso,
+      };
+      if (shouldCloseImmediately) {
+        firestoreUpdates.orderClosedAt = nowIso;
+      }
 
-      await setDoc(doc(db, 'bookings', bookingId), {
-        status: 'cancelled',
-        cancellationDetails: cancellationPayload,
-        updatedAt: new Date().toISOString(),
-      }, { merge: true });
+      const cleanFullBookingForBookings = Object.fromEntries(
+        Object.entries({ ...cancellationModalBooking, ...firestoreUpdates }).filter(([_, v]) => v !== undefined)
+      );
+      await setDoc(doc(db, 'booking_requests', bookingId), firestoreUpdates, { merge: true });
+      await setDoc(doc(db, 'bookings', bookingId), cleanFullBookingForBookings, { merge: true });
 
-      setBookings(prev => prev.map(b => b.id === bookingId ? {
-        ...b,
-        status: 'cancelled',
-        cancellationDetails: cancellationPayload,
-      } : b));
+      setBookings((prev) =>
+        prev.map((b) => (b.id === bookingId ? { ...b, ...firestoreUpdates } : b))
+      );
 
       if (selectedBooking?.id === bookingId) {
-        setSelectedBooking(prev => prev ? {
-          ...prev,
-          status: 'cancelled',
-          cancellationDetails: cancellationPayload,
-        } : null);
+        setSelectedBooking((prev) => (prev ? { ...prev, ...firestoreUpdates } : null));
       }
 
       setCancellationModalBooking(null);
-      setCustomAlert({ message: 'Order has been successfully cancelled.', type: 'success' });
+      setCustomAlert({
+        message: shouldCloseImmediately
+          ? 'Cancellation & refund approved. Order is now closed and moved to History.'
+          : 'Cancellation & refund request sent to Super Admin for approval. Order will close once approved.',
+        type: 'success',
+      });
     } catch (err) {
-      console.error('Error cancelling booking:', err);
-      setCustomAlert({ message: 'Failed to cancel order. Please try again.', type: 'error' });
+      console.error('Error submitting cancellation:', err);
+      setCustomAlert({ message: 'Failed to submit cancellation request. Please try again.', type: 'error' });
     } finally {
       setIsSubmittingCancellation(false);
+    }
+  };
+
+  const handleCancellationApproval = async (
+    bookingId: string,
+    approved: boolean,
+    customApprovalNotes?: string
+  ) => {
+    const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
+    if (!isSuperAdmin) {
+      setCustomAlert({
+        message: 'Only a Super Admin can approve or reject cancellation & refund requests.',
+        type: 'error',
+      });
+      return;
+    }
+
+    const target = bookings.find((x) => x.id === bookingId);
+    if (!target || !target.cancellationDetails) return;
+
+    const nowIso = new Date().toISOString();
+    const approverName = currentUser?.name || 'Super Admin';
+    const noteText =
+      (customApprovalNotes ?? cancellationApprovalNotesMap[bookingId] ?? '').trim();
+
+    if (approved) {
+      const updatedDetails: NonNullable<Booking['cancellationDetails']> = {
+        ...target.cancellationDetails,
+        approvalStatus: 'approved',
+        approvedBy: approverName,
+        approvedAt: nowIso,
+        cancelledAt: nowIso,
+        cancelledBy: target.cancellationDetails.requestedBy || approverName,
+        approvalNotes: noteText || target.cancellationDetails.approvalNotes || '',
+        refundedAt:
+          target.cancellationDetails.refundStatus === 'refunded' ||
+          target.cancellationDetails.refundStatus === 'partially_refunded'
+            ? target.cancellationDetails.refundedAt || nowIso
+            : target.cancellationDetails.refundedAt,
+      };
+      const cleanDetails = Object.fromEntries(
+        Object.entries(updatedDetails).filter(([_, v]) => v !== undefined)
+      ) as NonNullable<Booking['cancellationDetails']>;
+
+      const secUpdates: any = {};
+      if (target.securityDeposit && target.securityDeposit > 0) {
+        const refundAmt = cleanDetails.refundAmount || 0;
+        if (cleanDetails.refundStatus === 'refunded' || refundAmt >= target.securityDeposit) {
+          secUpdates.securityDepositRefunded = true;
+          secUpdates.securityDepositRefundedAt = nowIso;
+          secUpdates.securityDepositRefundMethod = cleanDetails.refundMethod || 'Bank Transfer';
+        }
+      }
+
+      const updatePayload: any = {
+        status: 'cancelled' as BookingStatus,
+        cancellationDetails: cleanDetails,
+        ...secUpdates,
+        orderClosedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setBookings((prev) =>
+        prev.map((x) => (x.id === bookingId ? { ...x, ...updatePayload } : x))
+      );
+      if (selectedBooking?.id === bookingId) {
+        setSelectedBooking((prev) => (prev ? { ...prev, ...updatePayload } : null));
+      }
+
+      try {
+        const cleanFullApproved = Object.fromEntries(
+          Object.entries({ ...target, ...updatePayload }).filter(([_, v]) => v !== undefined)
+        );
+        await setDoc(doc(db, 'booking_requests', bookingId), updatePayload, { merge: true });
+        await setDoc(doc(db, 'bookings', bookingId), cleanFullApproved, { merge: true });
+        setCustomAlert({
+          message: `Cancellation approved by ${approverName}. Order #${bookingId.slice(0, 8)} is now closed.`,
+          type: 'success',
+        });
+      } catch (err) {
+        console.error('Error approving cancellation:', err);
+        setCustomAlert({ message: 'Failed to save cancellation approval.', type: 'error' });
+      }
+    } else {
+      const restoredStatus: BookingStatus =
+        target.cancellationDetails.previousStatus &&
+        target.cancellationDetails.previousStatus !== 'cancellation_pending' &&
+        target.cancellationDetails.previousStatus !== 'cancelled'
+          ? target.cancellationDetails.previousStatus
+          : target.depositPaid
+          ? 'deposit_confirmed'
+          : 'new_enquiry';
+
+      const updatedDetails: NonNullable<Booking['cancellationDetails']> = {
+        ...target.cancellationDetails,
+        approvalStatus: 'rejected',
+        rejectedBy: approverName,
+        rejectedAt: nowIso,
+        approvalNotes: noteText || 'Cancellation request rejected by Super Admin.',
+      };
+      const cleanDetails = Object.fromEntries(
+        Object.entries(updatedDetails).filter(([_, v]) => v !== undefined)
+      ) as NonNullable<Booking['cancellationDetails']>;
+
+      const updatePayload: any = {
+        status: restoredStatus,
+        cancellationDetails: cleanDetails,
+        updatedAt: nowIso,
+      };
+
+      setBookings((prev) =>
+        prev.map((x) => (x.id === bookingId ? { ...x, ...updatePayload } : x))
+      );
+      if (selectedBooking?.id === bookingId) {
+        setSelectedBooking((prev) => (prev ? { ...prev, ...updatePayload } : null));
+      }
+
+      try {
+        const cleanFullApproved = Object.fromEntries(
+          Object.entries({ ...target, ...updatePayload }).filter(([_, v]) => v !== undefined)
+        );
+        await setDoc(doc(db, 'booking_requests', bookingId), updatePayload, { merge: true });
+        await setDoc(doc(db, 'bookings', bookingId), cleanFullApproved, { merge: true });
+        setCustomAlert({
+          message: `Cancellation rejected. Order restored to ${STATUS_LABELS[restoredStatus]}.`,
+          type: 'success',
+        });
+      } catch (err) {
+        console.error('Error rejecting cancellation:', err);
+        setCustomAlert({ message: 'Failed to reject cancellation.', type: 'error' });
+      }
     }
   };
 
@@ -1808,17 +2106,26 @@ Once you have completed the transfer, please send us a screenshot of the payment
     if (!window.confirm('Are you sure you want to restore and reopen this booking?')) return;
     try {
       const target = bookings.find(b => b.id === bookingId);
-      const restoredStatus: BookingStatus = target?.depositPaid ? 'deposit_confirmed' : 'new_enquiry';
+      const restoredStatus: BookingStatus =
+        target?.cancellationDetails?.previousStatus &&
+        target.cancellationDetails.previousStatus !== 'cancelled' &&
+        target.cancellationDetails.previousStatus !== 'cancellation_pending'
+          ? target.cancellationDetails.previousStatus
+          : target?.depositPaid
+          ? 'deposit_confirmed'
+          : 'new_enquiry';
 
       await setDoc(doc(db, 'booking_requests', bookingId), {
         status: restoredStatus,
         cancellationDetails: null,
+        orderClosedAt: null,
         updatedAt: new Date().toISOString(),
       }, { merge: true });
 
       await setDoc(doc(db, 'bookings', bookingId), {
         status: restoredStatus,
         cancellationDetails: null,
+        orderClosedAt: null,
         updatedAt: new Date().toISOString(),
       }, { merge: true });
 
@@ -1846,21 +2153,28 @@ Once you have completed the transfer, please send us a screenshot of the payment
     const details = booking.cancellationDetails;
     const clientFirstName = booking.name.split(' ')[0] || booking.name;
     const reasonText = details?.reason || 'Client request';
-    const advancePaid = details?.advancePaid || booking.deposit || 0;
-    const advanceStatus = booking.depositPaid && advancePaid > 0 
-      ? `• Advance Amount Paid: £${advancePaid.toLocaleString()} (${booking.paymentMethodDeposit || 'Received'})\n`
-      : '• Advance Amount Paid: £0 / No advance received\n';
+    const totalPaid = details?.totalPaid ?? details?.advancePaid ?? (booking.depositPaid ? booking.deposit : 0);
+    const refundAmt = details?.refundAmount ?? 0;
+    const forfeitedAmt = details?.forfeitedAmount ?? Math.max(0, totalPaid - refundAmt);
+    const refundBadge = getRefundStatusBadgeInfo(details?.refundStatus).label;
+
+    const paymentLine = totalPaid > 0
+      ? `• Total Amount Received: £${totalPaid.toLocaleString()}\n`
+      : '• Total Amount Received: £0 / No payment received\n';
+    const refundLine = totalPaid > 0
+      ? `• Refund Status: ${refundBadge}\n• Refund Amount: £${refundAmt.toLocaleString()}${details?.refundMethod && details.refundMethod !== 'N/A' ? ` (${details.refundMethod})` : ''}\n${forfeitedAmt > 0 ? `• Retained / Forfeited Amount: £${forfeitedAmt.toLocaleString()}\n` : ''}`
+      : '';
 
     return `Dear ${clientFirstName},
 
-This is an official cancellation confirmation from *Honeymoon Events* regarding your reservation.
+This is an official cancellation ${booking.status === 'cancellation_pending' ? 'request summary' : 'confirmation'} from *Honeymoon Events* regarding your reservation.
 
 *ORDER CANCELLATION DETAILS*
 • Order ID: #${booking.id}
 • Event Type: ${booking.eventType}
 • Original Scheduled Date: ${booking.date}
 • Reason for Cancellation: ${reasonText}
-${advanceStatus}${details?.notes ? `• Cancellation Remarks: ${details.notes}\n` : ''}
+${paymentLine}${refundLine}${details?.notes ? `• Remarks / Notes: ${details.notes}\n` : ''}
 Should you require any further assistance or wish to book an event in the future, please do not hesitate to contact us.
 
 Warm regards,
@@ -2361,6 +2675,51 @@ Warm regards,
     return total;
   };
 
+  const getBookingPaidSummary = (b: Booking) => {
+    const grandTotal = getTotalAmount(b);
+    const extraChargesTotal = (b.extraCharges || []).reduce((s, c) => s + c.amount, 0);
+    const isDepositPaid = !!(
+      b.depositPaid ||
+      !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending', 'cancelled', 'cancellation_pending'].includes(b.status)
+    );
+    const isFinalPaid = !!(b.finalPaymentPaid || b.status === 'completed');
+    const isExtraPaid = !!(b.status === 'completed' || !!b.paymentProofExtra || b.finalPaymentPaid);
+    const depositAmt = b.deposit || 0;
+    const finalPaymentAmt = Math.max(0, grandTotal - depositAmt - extraChargesTotal);
+    const totalPaid =
+      (isDepositPaid ? depositAmt : 0) +
+      (isFinalPaid ? finalPaymentAmt : 0) +
+      (isExtraPaid ? extraChargesTotal : 0);
+    const balanceDue = (b.status === 'cancelled' || isFinalPaid) ? 0 : Math.max(0, grandTotal - totalPaid);
+    return {
+      grandTotal,
+      extraChargesTotal,
+      isDepositPaid,
+      isFinalPaid,
+      isExtraPaid,
+      depositAmt,
+      finalPaymentAmt,
+      totalPaid,
+      balanceDue,
+    };
+  };
+
+  const getRefundStatusBadgeInfo = (refundStatus?: CancellationRefundStatus) => {
+    switch (refundStatus) {
+      case 'refunded':
+        return { label: 'Full Refund Issued ✓', cls: 'bg-emerald-50 text-emerald-700 border border-emerald-200' };
+      case 'partially_refunded':
+        return { label: 'Partially Refunded', cls: 'bg-blue-50 text-blue-700 border border-blue-200' };
+      case 'forfeited':
+        return { label: 'Forfeited / Non-Refundable', cls: 'bg-rose-50 text-rose-700 border border-rose-200' };
+      case 'pending_refund':
+        return { label: 'Refund Pending', cls: 'bg-amber-50 text-amber-800 border border-amber-200' };
+      case 'no_payment':
+      default:
+        return { label: 'No Payment Received', cls: 'bg-gray-100 text-gray-600 border border-gray-200' };
+    }
+  };
+
   const downloadInvoicePDF = (bookingData: Booking, isDepositOnly: boolean = false) => {
     const booking = { ...bookingData };
     if (isDepositOnly) {
@@ -2525,7 +2884,7 @@ Warm regards,
     const yearMatch = enquiriesFilterYear === 'all' || d.getFullYear() === enquiriesFilterYear;
     return monthMatch && yearMatch;
   });
-  const activeBookings = bookings.filter(b => b.status !== 'new_enquiry' && b.status !== 'completed');
+  const activeBookings = bookings.filter(b => b.status !== 'new_enquiry' && b.status !== 'completed' && b.status !== 'cancelled');
   const completedBookings = bookings.filter(b => b.status === 'completed').sort((a, b) => {
     const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : new Date(a.date).getTime());
     const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : new Date(b.date).getTime());
@@ -2533,8 +2892,12 @@ Warm regards,
   });
 
   const historyBookings = bookings.filter(b => {
+    const isCancelledClosed = b.status === 'cancelled';
     const statusIndex = STATUS_FLOW.indexOf(b.status);
-    if (statusIndex < STATUS_FLOW.indexOf('deposit_confirmed')) return false;
+    const inFlowHistory = statusIndex >= STATUS_FLOW.indexOf('deposit_confirmed');
+    if (!isCancelledClosed && !inFlowHistory) return false;
+    if (historyFilterStatus === 'completed' && b.status !== 'completed') return false;
+    if (historyFilterStatus === 'cancelled' && b.status !== 'cancelled') return false;
     if (historyFilterMonth === 'all' && historyFilterYear === 'all') return true;
     const targetDate = b.date || b.enquiryDate;
     if (!targetDate) return true;
@@ -2599,8 +2962,8 @@ Warm regards,
     active: activeBookings.length,
     completed: completedBookings.length,
     revenue: bookings.filter(b => b.status === 'completed').reduce((s, b) => s + getTotalAmount(b), 0),
-    depositsCollected: bookings.filter(b => b.depositPaid).reduce((s, b) => s + b.deposit, 0),
-    outstanding: bookings.filter(b => b.depositPaid && !b.finalPaymentPaid && b.status !== 'new_enquiry').reduce((s, b) => s + (getTotalAmount(b) - b.deposit), 0),
+    depositsCollected: bookings.filter(b => b.depositPaid && b.status !== 'cancelled').reduce((s, b) => s + b.deposit, 0),
+    outstanding: bookings.filter(b => b.depositPaid && !b.finalPaymentPaid && b.status !== 'new_enquiry' && b.status !== 'cancelled' && b.status !== 'cancellation_pending').reduce((s, b) => s + (getTotalAmount(b) - b.deposit), 0),
   };
 
   const availableYears = useMemo(() => {
@@ -2645,7 +3008,7 @@ Warm regards,
   const firstDay = getFirstDayOfMonth(calendarYear, calendarMonth);
   const calendarBookings = bookings.filter(b => {
     const d = new Date(b.date);
-    return d.getFullYear() === calendarYear && d.getMonth() === calendarMonth && b.status !== 'new_enquiry';
+    return d.getFullYear() === calendarYear && d.getMonth() === calendarMonth && b.status !== 'new_enquiry' && b.status !== 'cancelled';
   });
 
   const getBookingsForDay = (day: number) => {
@@ -2654,6 +3017,16 @@ Warm regards,
   };
 
   const pendingDiscounts = bookings.filter(b => b.discountRequest?.status === 'pending');
+  const pendingCancellations = bookings.filter(
+    b => b.status === 'cancellation_pending' || b.cancellationDetails?.approvalStatus === 'pending'
+  );
+  const cancellationHistoryRecords = bookings.filter(
+    b =>
+      b.status === 'cancelled' ||
+      (b.cancellationDetails &&
+        b.cancellationDetails.approvalStatus &&
+        b.cancellationDetails.approvalStatus !== 'pending')
+  );
   
   const navItems: { id: AdminTab; label: string; icon: string; badge?: number; requiredPerm?: string }[] = [
     { id: 'overview', label: 'Overview', icon: 'Squares2X2Icon' },
@@ -2666,13 +3039,14 @@ Warm regards,
     { id: 'menus', label: 'Menus', icon: 'ClipboardDocumentListIcon', requiredPerm: 'manage_menus' },
     { id: 'history', label: 'History', icon: 'ArchiveBoxIcon', requiredPerm: 'manage_history' },
     { id: 'discount_approvals', label: 'Discount Approvals', icon: 'TagIcon', badge: pendingDiscounts.length || undefined, requiredPerm: 'manage_discounts' },
+    { id: 'cancellation_approvals', label: 'Cancellation Approvals', icon: 'XCircleIcon', badge: pendingCancellations.length || undefined, requiredPerm: 'manage_cancellations' },
     { id: 'settings', label: 'Settings', icon: 'Cog6ToothIcon', requiredPerm: 'manage_settings' },
     { id: 'access', label: 'Access Control', icon: 'ShieldCheckIcon', requiredPerm: 'manage_access' },
     { id: 'tracker', label: 'Booking Tracker', icon: 'MapIcon', requiredPerm: 'manage_tracker' },
   ];
 
   const visibleNavItems = navItems.filter(item => {
-    if (userPermissions === 'all') return true;
+    if (userPermissions === 'all' || currentUser?.role === 'Super Admin') return true;
     if (!item.requiredPerm) return true; // always show overview if they log in
     return userPermissions.includes(item.requiredPerm);
   });
@@ -2816,6 +3190,7 @@ Warm regards,
                 {activeTab === 'settings' && 'Venue configuration'}
                 {activeTab === 'access' && 'Manage roles and permissions'}
                 {activeTab === 'discount_approvals' && 'Review discount requests'}
+                {activeTab === 'cancellation_approvals' && 'Review cancellation & refund approvals'}
                 {activeTab === 'tracker' && 'Track booking progress step-by-step'}
               </p>
             </div>
@@ -3072,11 +3447,11 @@ Warm regards,
                   <div className="flex items-center gap-1.5 bg-white border border-gray-200 rounded-xl px-3 py-1.5 flex-wrap">
                     <Icon name="FunnelIcon" size={14} className="text-gray-400" />
                     <span className="text-xs text-gray-500 font-medium">Status:</span>
-                    {['all', ...STATUS_FLOW.filter(s => s !== 'new_enquiry')].map((s) => (
+                    {['all', ...STATUS_FLOW.filter(s => s !== 'new_enquiry'), 'cancellation_pending', 'cancelled'].map((s) => (
                       <button key={s} onClick={() => setFilterStatus(s)}
                         className={`px-2.5 py-1 rounded-lg text-xs font-medium capitalize transition-colors ${filterStatus === s ? 'text-white' : 'text-gray-500 hover:bg-gray-100'}`}
                         style={filterStatus === s ? { background: 'linear-gradient(135deg, #C8860A, #F0A830)' } : {}}>
-                        {s === 'all' ? 'All' : STATUS_LABELS[s as BookingStatus]}
+                        {s === 'all' ? 'All Active' : STATUS_LABELS[s as BookingStatus]}
                       </button>
                     ))}
                   </div>
@@ -3127,7 +3502,9 @@ Warm regards,
               <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
                 <div className="overflow-x-auto">
                   {(() => {
-                    const bookingsList = filtered.filter(b => b.status !== 'new_enquiry');
+                    const bookingsList = filtered.filter(b =>
+                      b.status !== 'new_enquiry' && (filterStatus !== 'all' || b.status !== 'cancelled')
+                    );
                     const totalBookingsCount = bookingsList.length;
                     const totalBookingPages = Math.max(1, Math.ceil(totalBookingsCount / bookingPageSize));
                     const currentBookingPage = Math.min(Math.max(1, bookingPage), totalBookingPages);
@@ -3154,18 +3531,12 @@ Warm regards,
                           </thead>
                           <tbody className="divide-y divide-gray-50">
                             {paginatedBookings.map((booking) => {
-                              const total = getTotalAmount(booking);
-                              const extraChargesTotal = (booking.extraCharges || []).reduce((s, c) => s + c.amount, 0);
-                              const isDepositPaid = booking.depositPaid || !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending'].includes(booking.status);
-                              const isFinalPaid = booking.finalPaymentPaid || booking.status === 'completed';
-                              const isExtraPaid = booking.status === 'completed' || !!booking.paymentProofExtra || booking.finalPaymentPaid;
-
+                              const paidSummary = getBookingPaidSummary(booking);
+                              const total = paidSummary.grandTotal;
+                              const isDepositPaid = paidSummary.isDepositPaid;
+                              const isFinalPaid = paidSummary.isFinalPaid;
                               const depositAmt = booking.deposit || (pricingDetails.depositPercentage || 500);
-                              const finalPaymentAmt = Math.max(0, total - depositAmt - extraChargesTotal);
-                              const totalPaid = (isDepositPaid ? depositAmt : 0) +
-                                                (isFinalPaid ? finalPaymentAmt : 0) +
-                                                (isExtraPaid ? extraChargesTotal : 0);
-                              const balanceDue = isFinalPaid ? 0 : Math.max(0, total - totalPaid);
+                              const balanceDue = paidSummary.balanceDue;
 
                               return (
                                 <tr key={booking.id} className="hover:bg-gray-50/80 transition-colors">
@@ -3224,7 +3595,29 @@ Warm regards,
 
                                   {/* Balance Due (Pending Amount) */}
                                   <td className="px-4 py-3.5">
-                                    {isFinalPaid || balanceDue <= 0 ? (
+                                    {booking.status === 'cancelled' ? (
+                                      <div className="space-y-0.5">
+                                        <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${getRefundStatusBadgeInfo(booking.cancellationDetails?.refundStatus).cls}`}>
+                                          {getRefundStatusBadgeInfo(booking.cancellationDetails?.refundStatus).label}
+                                        </span>
+                                        {booking.cancellationDetails?.refundAmount !== undefined && booking.cancellationDetails.refundAmount > 0 && (
+                                          <div className="text-[11px] font-bold text-emerald-700">
+                                            Refund: £{booking.cancellationDetails.refundAmount.toLocaleString()}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : booking.status === 'cancellation_pending' ? (
+                                      <div className="space-y-0.5">
+                                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-50 text-orange-800 border border-orange-300">
+                                          ⏳ Super Admin Review
+                                        </span>
+                                        {booking.cancellationDetails?.refundAmount !== undefined && (
+                                          <div className="text-[11px] font-semibold text-orange-800">
+                                            Req. Refund: £{booking.cancellationDetails.refundAmount.toLocaleString()}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : isFinalPaid || balanceDue <= 0 ? (
                                       <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
                                         <span>✓</span> {booking.securityDeposit && booking.securityDeposit > 0 ? 'Paid in Full • Deposit Refunded' : 'Paid in Full'}
                                       </span>
@@ -3291,11 +3684,27 @@ Warm regards,
                                           e.stopPropagation();
                                           handleOpenCancellationModal(booking);
                                         }}
-                                        className="text-xs font-semibold flex items-center gap-1 text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2 py-1 rounded-lg shadow-2xs transition-colors whitespace-nowrap"
-                                        title={booking.status === 'cancelled' ? 'View cancellation details' : 'Cancel booking order'}
+                                        className={`text-xs font-semibold flex items-center gap-1 px-2 py-1 rounded-lg border shadow-2xs transition-colors whitespace-nowrap ${
+                                          booking.status === 'cancellation_pending'
+                                            ? 'text-orange-800 bg-orange-50 hover:bg-orange-100 border-orange-300'
+                                            : 'text-rose-700 bg-rose-50 hover:bg-rose-100 border-rose-200'
+                                        }`}
+                                        title={
+                                          booking.status === 'cancelled'
+                                            ? 'View cancellation & refund record'
+                                            : booking.status === 'cancellation_pending'
+                                            ? 'Edit pending cancellation / refund request'
+                                            : 'Cancel booking order & track refund'
+                                        }
                                       >
                                         <Icon name="XCircleIcon" size={11} />
-                                        <span>{booking.status === 'cancelled' ? 'Cancelled' : 'Cancel'}</span>
+                                        <span>
+                                          {booking.status === 'cancelled'
+                                            ? 'Cancelled'
+                                            : booking.status === 'cancellation_pending'
+                                            ? 'Pending Cancel'
+                                            : 'Cancel'}
+                                        </span>
                                       </button>
                                       <div className="flex items-center gap-1 border-l border-gray-200 pl-2">
                                         <button
@@ -3683,23 +4092,15 @@ Warm regards,
               let revenue = 0;
 
               paymentBookings.forEach((b) => {
-                const total = getTotalAmount(b);
-                const extraChargesTotal = (b.extraCharges || []).reduce((s, c) => s + c.amount, 0);
-                const isDepositPaid = b.depositPaid || !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending'].includes(b.status);
-                const isFinalPaid = b.finalPaymentPaid || b.status === 'completed';
-                const isExtraPaid = b.status === 'completed' || !!b.paymentProofExtra || b.finalPaymentPaid;
-
-                const depositAmt = b.deposit || (pricingDetails.depositPercentage || 500);
-                const finalPaymentAmt = Math.max(0, total - depositAmt - extraChargesTotal);
-                const totalPaid = (isDepositPaid ? depositAmt : 0) +
-                                  (isFinalPaid ? finalPaymentAmt : 0) +
-                                  (isExtraPaid ? extraChargesTotal : 0);
-                const balanceDue = isFinalPaid ? 0 : Math.max(0, total - totalPaid);
-
-                if (isDepositPaid) depositsCollected += depositAmt;
-                outstanding += balanceDue;
-                if (b.status === 'completed' || isFinalPaid) {
-                  revenue += total;
+                const paid = getBookingPaidSummary(b);
+                if (paid.isDepositPaid && b.status !== 'cancelled') depositsCollected += paid.depositAmt;
+                if (b.status !== 'cancelled' && b.status !== 'cancellation_pending') {
+                  outstanding += paid.balanceDue;
+                }
+                if (b.status === 'completed' || paid.isFinalPaid) {
+                  revenue += paid.grandTotal;
+                } else if (b.status === 'cancelled' && paid.totalPaid > 0) {
+                  revenue += Math.max(0, paid.totalPaid - (b.cancellationDetails?.refundAmount || 0));
                 }
               });
 
@@ -3834,18 +4235,12 @@ Warm regards,
                       </thead>
                       <tbody className="divide-y divide-gray-50">
                         {paymentBookings.map((b) => {
-                          const total = getTotalAmount(b);
-                          const extraChargesTotal = (b.extraCharges || []).reduce((s, c) => s + c.amount, 0);
-                          const isDepositPaid = b.depositPaid || !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending'].includes(b.status);
-                          const isFinalPaid = b.finalPaymentPaid || b.status === 'completed';
-                          const isExtraPaid = b.status === 'completed' || !!b.paymentProofExtra || b.finalPaymentPaid;
-
+                          const paidSummary = getBookingPaidSummary(b);
+                          const total = paidSummary.grandTotal;
+                          const isDepositPaid = paidSummary.isDepositPaid;
+                          const isFinalPaid = paidSummary.isFinalPaid;
                           const depositAmt = b.deposit || (pricingDetails.depositPercentage || 500);
-                          const finalPaymentAmt = Math.max(0, total - depositAmt - extraChargesTotal);
-                          const totalPaid = (isDepositPaid ? depositAmt : 0) +
-                                            (isFinalPaid ? finalPaymentAmt : 0) +
-                                            (isExtraPaid ? extraChargesTotal : 0);
-                          const balanceDue = isFinalPaid ? 0 : Math.max(0, total - totalPaid);
+                          const balanceDue = paidSummary.balanceDue;
 
                           return (
                             <tr key={b.id} className="hover:bg-gray-50/80 transition-colors">
@@ -3870,7 +4265,17 @@ Warm regards,
                                 <div className="text-xs text-gray-400">{isDepositPaid ? '✓ Paid' : 'Pending'}</div>
                               </td>
                               <td className="px-4 py-3.5">
-                                {isFinalPaid || balanceDue <= 0 ? (
+                                {b.status === 'cancelled' ? (
+                                  <div className="space-y-0.5">
+                                    <span className="inline-flex items-center text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
+                                      Cancelled {b.cancellationDetails?.refundAmount ? `• Refund £${b.cancellationDetails.refundAmount.toLocaleString()}` : ''}
+                                    </span>
+                                  </div>
+                                ) : b.status === 'cancellation_pending' ? (
+                                  <span className="inline-flex items-center text-[11px] font-bold text-orange-800 bg-orange-50 border border-orange-300 px-2 py-0.5 rounded-full">
+                                    ⏳ Cancellation Pending
+                                  </span>
+                                ) : isFinalPaid || balanceDue <= 0 ? (
                                   <span className="text-sm text-emerald-600 font-semibold">Paid in full</span>
                                 ) : (
                                   <span className="text-sm font-semibold text-amber-700">£{balanceDue.toLocaleString()}</span>
@@ -4410,6 +4815,22 @@ Warm regards,
                   <input type="text" placeholder="Search history..." value={historySearch} onChange={(e) => setHistorySearch(e.target.value)} className="w-full pl-9 pr-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none bg-white" />
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center bg-gray-100 p-0.5 rounded-lg border border-gray-200">
+                    {(['all', 'completed', 'cancelled'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setHistoryFilterStatus(st)}
+                        className={`px-2.5 py-1 text-xs font-semibold rounded-md capitalize transition-colors ${
+                          historyFilterStatus === st
+                            ? 'bg-white shadow-xs text-gray-900'
+                            : 'text-gray-500 hover:text-gray-800'
+                        }`}
+                      >
+                        {st === 'all' ? 'All Records' : st === 'completed' ? 'Completed' : 'Cancelled'}
+                      </button>
+                    ))}
+                  </div>
                   <span className="text-xs text-gray-500 font-medium">Filter Month:</span>
                   <select
                     value={historyFilterMonth}
@@ -4467,12 +4888,17 @@ Warm regards,
                               <div className="text-xs text-gray-400">{b.email} · {b.phone}</div>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${STATUS_COLORS[b.status]}`}>
                               <span className={`w-1.5 h-1.5 rounded-full ${STATUS_DOT[b.status]}`} />
-                              {STATUS_LABELS[b.status]}
+                              {b.status === 'cancelled' ? 'Cancelled & Closed' : STATUS_LABELS[b.status]}
                             </span>
-                            {b.securityDeposit && b.securityDeposit > 0 ? (
+                            {b.status === 'cancelled' && b.cancellationDetails?.refundStatus && (
+                              <span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full ${getRefundStatusBadgeInfo(b.cancellationDetails.refundStatus).cls}`}>
+                                {getRefundStatusBadgeInfo(b.cancellationDetails.refundStatus).label}
+                              </span>
+                            )}
+                            {b.status !== 'cancelled' && b.securityDeposit && b.securityDeposit > 0 ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
                                 <span>🛡️</span> £{b.securityDeposit.toLocaleString()} Deposit Refunded ✓
                               </span>
@@ -4557,31 +4983,92 @@ Warm regards,
                           ))}
                         </div>
                         <div className="border-t border-gray-100 pt-4">
-                          <div className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-2">Financial Summary</div>
-                          <div className="flex flex-wrap gap-4 text-sm">
-                            <div><span className="text-gray-500">Base: </span><span className="font-semibold text-gray-900">£{b.baseAmount.toLocaleString()}</span></div>
-                            {b.extraCharges.length > 0 && (
-                              <div><span className="text-gray-500">Extras: </span><span className="font-semibold text-amber-700">+£{b.extraCharges.reduce((s, c) => s + c.amount, 0).toLocaleString()}</span></div>
-                            )}
-                            {b.discount && (
-                              <div><span className="text-gray-500">Discount: </span><span className="font-semibold text-red-600">-£{getDiscountAmount(b).toLocaleString()}</span></div>
-                            )}
-                            {b.securityDeposit && b.securityDeposit > 0 ? (
-                              <>
-                                <div><span className="text-gray-500">Gross Total: </span><span className="font-bold text-gray-900">£{getTotalAmount(b).toLocaleString()}</span></div>
-                                <div><span className="text-gray-500">Security Deposit: </span><span className="font-semibold text-emerald-700">£{b.securityDeposit.toLocaleString()} (Refunded ✓)</span></div>
-                                <div><span className="text-gray-500">Net Settled: </span><span className="font-bold" style={{ color: '#C8860A' }}>£{(getTotalAmount(b) - b.securityDeposit).toLocaleString()}</span></div>
-                              </>
-                            ) : (
-                              <div><span className="text-gray-500">Total: </span><span className="font-bold" style={{ color: '#C8860A' }}>£{getTotalAmount(b).toLocaleString()}</span></div>
-                            )}
-                            <div className="flex items-center gap-1">
-                              <Icon name="CheckCircleIcon" size={14} className="text-emerald-500" />
-                              <span className="text-emerald-700 font-medium text-xs">
-                                {b.securityDeposit && b.securityDeposit > 0 ? 'Fully Paid & Deposit Refunded ✓' : 'Fully Paid'}
-                              </span>
-                            </div>
+                          <div className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-2">
+                            {b.status === 'cancelled' ? 'Cancellation & Refund Summary' : 'Financial Summary'}
                           </div>
+                          {b.status === 'cancelled' ? (
+                            <div className="space-y-2.5">
+                              <div className="flex flex-wrap gap-4 text-sm">
+                                <div>
+                                  <span className="text-gray-500">Order Value: </span>
+                                  <span className="font-semibold text-gray-900">£{getTotalAmount(b).toLocaleString()}</span>
+                                </div>
+                                <div>
+                                  <span className="text-gray-500">Total Paid: </span>
+                                  <span className="font-semibold text-gray-900">
+                                    £{(b.cancellationDetails?.totalPaid ?? b.cancellationDetails?.advancePaid ?? (b.depositPaid ? b.deposit : 0)).toLocaleString()}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-gray-500">Refunded: </span>
+                                  <span className="font-bold text-emerald-700">
+                                    -£{(b.cancellationDetails?.refundAmount ?? 0).toLocaleString()}
+                                    {b.cancellationDetails?.refundMethod && b.cancellationDetails.refundMethod !== 'N/A'
+                                      ? ` (${b.cancellationDetails.refundMethod})`
+                                      : ''}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-gray-500">Retained / Forfeited: </span>
+                                  <span className="font-bold text-rose-700">
+                                    £{(
+                                      b.cancellationDetails?.forfeitedAmount ??
+                                      Math.max(
+                                        0,
+                                        (b.cancellationDetails?.totalPaid ?? b.cancellationDetails?.advancePaid ?? (b.depositPaid ? b.deposit : 0)) -
+                                          (b.cancellationDetails?.refundAmount ?? 0)
+                                      )
+                                    ).toLocaleString()}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <Icon name="XCircleIcon" size={14} className="text-rose-500" />
+                                  <span className="text-rose-700 font-medium text-xs">
+                                    Cancelled &amp; Closed
+                                    {b.cancellationDetails?.approvedBy ? ` • Approved by ${b.cancellationDetails.approvedBy}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+                              {(b.cancellationDetails?.reason || b.cancellationDetails?.notes) && (
+                                <div className="bg-rose-50/70 border border-rose-100 rounded-lg px-3 py-2 text-xs text-rose-950 flex flex-wrap gap-x-4 gap-y-1">
+                                  {b.cancellationDetails?.reason && (
+                                    <span><strong>Reason:</strong> {b.cancellationDetails.reason}</span>
+                                  )}
+                                  {b.cancellationDetails?.refundReference && (
+                                    <span><strong>Ref:</strong> {b.cancellationDetails.refundReference}</span>
+                                  )}
+                                  {b.cancellationDetails?.notes && (
+                                    <span><strong>Notes:</strong> {b.cancellationDetails.notes}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap gap-4 text-sm">
+                              <div><span className="text-gray-500">Base: </span><span className="font-semibold text-gray-900">£{b.baseAmount.toLocaleString()}</span></div>
+                              {b.extraCharges.length > 0 && (
+                                <div><span className="text-gray-500">Extras: </span><span className="font-semibold text-amber-700">+£{b.extraCharges.reduce((s, c) => s + c.amount, 0).toLocaleString()}</span></div>
+                              )}
+                              {b.discount && (
+                                <div><span className="text-gray-500">Discount: </span><span className="font-semibold text-red-600">-£{getDiscountAmount(b).toLocaleString()}</span></div>
+                              )}
+                              {b.securityDeposit && b.securityDeposit > 0 ? (
+                                <>
+                                  <div><span className="text-gray-500">Gross Total: </span><span className="font-bold text-gray-900">£{getTotalAmount(b).toLocaleString()}</span></div>
+                                  <div><span className="text-gray-500">Security Deposit: </span><span className="font-semibold text-emerald-700">£{b.securityDeposit.toLocaleString()} (Refunded ✓)</span></div>
+                                  <div><span className="text-gray-500">Net Settled: </span><span className="font-bold" style={{ color: '#C8860A' }}>£{(getTotalAmount(b) - b.securityDeposit).toLocaleString()}</span></div>
+                                </>
+                              ) : (
+                                <div><span className="text-gray-500">Total: </span><span className="font-bold" style={{ color: '#C8860A' }}>£{getTotalAmount(b).toLocaleString()}</span></div>
+                              )}
+                              <div className="flex items-center gap-1">
+                                <Icon name="CheckCircleIcon" size={14} className="text-emerald-500" />
+                                <span className="text-emerald-700 font-medium text-xs">
+                                  {b.securityDeposit && b.securityDeposit > 0 ? 'Fully Paid & Deposit Refunded ✓' : 'Fully Paid'}
+                                </span>
+                              </div>
+                            </div>
+                          )}
                         </div>
 
                         {/* Payment proofs */}
@@ -5059,6 +5546,293 @@ Warm regards,
               </div>
             </div>
           )}
+          {/* ─── CANCELLATION & REFUND APPROVALS ─── */}
+          {activeTab === 'cancellation_approvals' && (() => {
+            const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
+            return (
+              <div className="space-y-4">
+                <div className="bg-white rounded-xl border border-gray-200 overflow-hidden p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                    <div>
+                      <h3 className="font-semibold text-gray-900 flex items-center gap-2">
+                        <Icon name="XCircleIcon" size={18} className="text-rose-600" />
+                        Cancellation &amp; Refund Approvals
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Super Admin must review refund details &amp; notes and approve before an order completely closes.
+                      </p>
+                    </div>
+                    <div className="flex bg-gray-100 p-1 rounded-lg">
+                      <button
+                        onClick={() => setCancellationApprovalTab('pending')}
+                        className={`px-4 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                          cancellationApprovalTab === 'pending'
+                            ? 'bg-white shadow-sm text-gray-900'
+                            : 'text-gray-500 hover:text-gray-700'
+                        }`}
+                      >
+                        Pending Requests ({pendingCancellations.length})
+                      </button>
+                      <button
+                        onClick={() => setCancellationApprovalTab('history')}
+                        className={`px-4 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                          cancellationApprovalTab === 'history'
+                            ? 'bg-white shadow-sm text-gray-900'
+                            : 'text-gray-500 hover:text-gray-700'
+                        }`}
+                      >
+                        Approval History ({cancellationHistoryRecords.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  {!isSuperAdmin && (
+                    <div className="mb-4 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-xs text-amber-900 flex items-center gap-2 font-medium">
+                      <Icon name="LockClosedIcon" size={15} className="text-amber-700 flex-shrink-0" />
+                      <span>
+                        Viewing in read-only mode ({currentUser?.role}). Only a <strong>Super Admin</strong> can approve or reject cancellation &amp; refund requests to close orders.
+                      </span>
+                    </div>
+                  )}
+
+                  {cancellationApprovalTab === 'pending' ? (
+                    pendingCancellations.length === 0 ? (
+                      <div className="text-center py-12 text-gray-400 text-sm">
+                        <Icon name="CheckBadgeIcon" size={36} className="mx-auto mb-3 text-gray-300" />
+                        No pending cancellation requests awaiting Super Admin approval
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {pendingCancellations.map((b) => {
+                          const d = b.cancellationDetails;
+                          const paidSummary = getBookingPaidSummary(b);
+                          const totalPaid = d?.totalPaid ?? paidSummary.totalPaid;
+                          const refundAmt = d?.refundAmount ?? 0;
+                          const forfeitedAmt = d?.forfeitedAmount ?? Math.max(0, totalPaid - refundAmt);
+                          const badgeInfo = getRefundStatusBadgeInfo(d?.refundStatus);
+
+                          return (
+                            <div
+                              key={b.id}
+                              className="border border-orange-200 rounded-xl p-5 bg-white flex flex-col lg:flex-row gap-6 items-start shadow-sm hover:shadow-md transition-shadow border-l-4 border-l-orange-500"
+                            >
+                              <div className="flex-1 space-y-4 w-full">
+                                <div className="flex justify-between items-start flex-wrap gap-3">
+                                  <div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <h4 className="font-bold text-gray-900 text-base">{b.name}</h4>
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-50 text-orange-800 border border-orange-300">
+                                        ⏳ Pending Super Admin Approval
+                                      </span>
+                                    </div>
+                                    <div className="text-xs text-gray-500 mt-1">
+                                      Order #{b.id.slice(0, 10)} • {b.email} • {b.phone}
+                                    </div>
+                                    {d?.requestedBy && (
+                                      <div className="text-[11px] text-gray-400 mt-0.5">
+                                        Requested by <strong className="text-gray-600">{d.requestedBy}</strong>
+                                        {d.requestedAt ? ` on ${new Date(d.requestedAt).toLocaleString('en-GB')}` : ''}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className={`px-3 py-1.5 rounded-lg text-right ${badgeInfo.cls}`}>
+                                    <div className="text-[10px] font-bold uppercase tracking-wide">Refund Disposition</div>
+                                    <div className="font-bold text-sm mt-0.5">{badgeInfo.label}</div>
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-gray-50 rounded-lg p-3 border border-gray-100 text-xs">
+                                  <div>
+                                    <div className="text-gray-400 mb-0.5">Event &amp; Date</div>
+                                    <div className="font-semibold text-gray-800">{b.eventType} • {b.date}</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-gray-400 mb-0.5">Package &amp; Guests</div>
+                                    <div className="font-semibold text-gray-800">{b.selectedMenu || b.package} ({b.guests})</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-gray-400 mb-0.5">Previous Stage</div>
+                                    <div className="font-semibold text-gray-800">
+                                      {d?.previousStatus ? STATUS_LABELS[d.previousStatus] : 'Active'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-gray-400 mb-0.5">Reason</div>
+                                    <div className="font-semibold text-rose-800">{d?.reason || 'Client request'}</div>
+                                  </div>
+                                </div>
+
+                                <div className="bg-white border border-gray-200 rounded-lg p-3.5 space-y-2 text-sm">
+                                  <div className="flex justify-between">
+                                    <span className="text-gray-500 font-medium">Order Grand Total</span>
+                                    <span className="font-semibold text-gray-900">£{paidSummary.grandTotal.toLocaleString()}</span>
+                                  </div>
+                                  <div className="flex justify-between">
+                                    <span className="text-gray-500 font-medium">Total Paid by Customer</span>
+                                    <span className="font-bold text-gray-900">£{totalPaid.toLocaleString()}</span>
+                                  </div>
+                                  <div className="flex justify-between">
+                                    <span className="text-emerald-700 font-medium">
+                                      Proposed Refund Amount ({d?.refundMethod || 'N/A'})
+                                    </span>
+                                    <span className="font-bold text-emerald-700">-£{refundAmt.toLocaleString()}</span>
+                                  </div>
+                                  <div className="flex justify-between border-t border-gray-100 pt-2">
+                                    <span className="text-rose-700 font-bold text-xs uppercase tracking-wide">
+                                      Retained / Forfeited Amount
+                                    </span>
+                                    <span className="font-bold text-base text-rose-700">£{forfeitedAmt.toLocaleString()}</span>
+                                  </div>
+                                  {d?.refundReference && (
+                                    <div className="text-xs text-gray-500 pt-1">
+                                      Refund Reference: <strong className="text-gray-800">{d.refundReference}</strong>
+                                    </div>
+                                  )}
+                                  {d?.notes && (
+                                    <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-2.5 text-xs text-amber-950 mt-1">
+                                      <strong>Staff Remarks / Notes:</strong> {d.notes}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {isSuperAdmin && (
+                                  <div className="pt-1">
+                                    <label className="block text-[11px] font-bold text-gray-600 uppercase tracking-wide mb-1">
+                                      Super Admin Approval / Closure Note (Optional)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={cancellationApprovalNotesMap[b.id] || ''}
+                                      onChange={(e) =>
+                                        setCancellationApprovalNotesMap((prev) => ({
+                                          ...prev,
+                                          [b.id]: e.target.value,
+                                        }))
+                                      }
+                                      placeholder="Add Super Admin sign-off note or rejection reason..."
+                                      className="w-full border border-gray-300 rounded-lg px-3 py-2 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#C8860A]"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex flex-col gap-2.5 w-full lg:w-56 flex-shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenCancellationModal(b)}
+                                  className="w-full border border-amber-300 text-amber-800 bg-amber-50 hover:bg-amber-100 font-semibold py-2 rounded-lg text-xs transition-colors flex items-center justify-center gap-1.5"
+                                >
+                                  <Icon name="PencilSquareIcon" size={14} />
+                                  Edit Refund / Notes
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedBooking(b)}
+                                  className="w-full border border-gray-200 text-gray-700 bg-gray-50 hover:bg-gray-100 font-semibold py-2 rounded-lg text-xs transition-colors flex items-center justify-center gap-1.5"
+                                >
+                                  <Icon name="EyeIcon" size={14} />
+                                  View Booking Drawer
+                                </button>
+                                {isSuperAdmin ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCancellationApproval(b.id, true)}
+                                      className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-lg text-xs transition-colors shadow-sm flex items-center justify-center gap-1.5"
+                                    >
+                                      <Icon name="CheckBadgeIcon" size={15} />
+                                      Approve &amp; Close Order
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCancellationApproval(b.id, false)}
+                                      className="w-full border border-red-200 text-red-600 hover:bg-red-50 font-semibold py-2 rounded-lg text-xs transition-colors flex items-center justify-center gap-1.5"
+                                    >
+                                      <Icon name="XMarkIcon" size={14} />
+                                      Reject &amp; Restore
+                                    </button>
+                                  </>
+                                ) : (
+                                  <div className="text-center text-[11px] font-semibold text-orange-800 bg-orange-50 border border-orange-200 rounded-lg py-2 px-3">
+                                    ⏳ Awaiting Super Admin Sign-Off
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )
+                  ) : cancellationHistoryRecords.length === 0 ? (
+                    <div className="text-center py-12 text-gray-400 text-sm">
+                      <Icon name="ClockIcon" size={36} className="mx-auto mb-3 text-gray-300" />
+                      No cancellation approval history yet
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {cancellationHistoryRecords.map((b) => {
+                        const d = b.cancellationDetails;
+                        const isRejected = d?.approvalStatus === 'rejected' && b.status !== 'cancelled';
+                        const badgeInfo = getRefundStatusBadgeInfo(d?.refundStatus);
+                        const totalPaid = d?.totalPaid ?? d?.advancePaid ?? (b.depositPaid ? b.deposit : 0);
+                        const refundAmt = d?.refundAmount ?? 0;
+
+                        return (
+                          <div
+                            key={b.id}
+                            className={`border border-gray-200 rounded-xl p-5 bg-white flex flex-col gap-3 shadow-sm opacity-95 ${
+                              isRejected ? 'border-l-4 border-l-amber-500' : 'border-l-4 border-l-rose-500'
+                            }`}
+                          >
+                            <div className="flex justify-between items-start flex-wrap gap-2">
+                              <div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <h4 className="font-bold text-gray-900 text-base">{b.name}</h4>
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${badgeInfo.cls}`}>
+                                    {badgeInfo.label}
+                                  </span>
+                                </div>
+                                <div className="text-xs text-gray-500 mt-1">{b.email} • {b.phone}</div>
+                              </div>
+                              <div
+                                className={`border px-3 py-1.5 rounded-lg text-right ${
+                                  isRejected ? 'bg-amber-50 border-amber-200' : 'bg-rose-50 border-rose-200'
+                                }`}
+                              >
+                                <div
+                                  className={`text-xs font-semibold uppercase tracking-wide flex items-center gap-1 justify-end ${
+                                    isRejected ? 'text-amber-800' : 'text-rose-700'
+                                  }`}
+                                >
+                                  <Icon name={isRejected ? 'ArrowPathIcon' : 'CheckBadgeIcon'} size={14} />
+                                  {isRejected ? 'Cancellation Rejected (Restored)' : 'Approved & Order Closed'}
+                                </div>
+                                <div className="text-xs text-gray-700 mt-0.5 font-semibold">
+                                  Refund: £{refundAmt.toLocaleString()} / Paid: £{totalPaid.toLocaleString()}
+                                </div>
+                                <div className="text-[11px] text-gray-500 mt-0.5">
+                                  By: {isRejected ? d?.rejectedBy || 'Super Admin' : d?.approvedBy || d?.cancelledBy || 'Super Admin'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-4 text-xs text-gray-600 border-t border-gray-100 pt-3">
+                              <div><span className="text-gray-400 mr-1">Event:</span> {b.eventType} ({b.date})</div>
+                              <div><span className="text-gray-400 mr-1">Reason:</span> {d?.reason || 'N/A'}</div>
+                              {d?.notes && <div><span className="text-gray-400 mr-1">Notes:</span> "{d.notes}"</div>}
+                              {d?.approvalNotes && (
+                                <div><span className="text-gray-400 mr-1">Admin Note:</span> "{d.approvalNotes}"</div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           {activeTab === 'access' && (
             <AccessControl currentUserRole={currentUser?.role} />
           )}
@@ -5139,6 +5913,9 @@ Warm regards,
                                 {STATUS_LABELS[s]} ({bookings.filter(b => b.status === s).length})
                               </option>
                             ))}
+                            <option value="cancellation_pending">
+                              Cancellation Pending ({bookings.filter(b => b.status === 'cancellation_pending').length})
+                            </option>
                             <option value="cancelled">
                               Cancelled ({bookings.filter(b => b.status === 'cancelled').length})
                             </option>
@@ -5343,8 +6120,8 @@ Warm regards,
                           </button>
                           <button
                             onClick={() => handleGoBackStatus(tb.id)}
-                            disabled={currentStepIdx === 0}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1 transition-all ${currentStepIdx === 0 ? 'bg-gray-100 text-gray-300 border-gray-200 cursor-not-allowed' : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'}`}
+                            disabled={currentStepIdx <= 0}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1 transition-all ${currentStepIdx <= 0 ? 'bg-gray-100 text-gray-300 border-gray-200 cursor-not-allowed' : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'}`}
                             title="Move back to previous status"
                           >
                             <Icon name="ArrowLeftIcon" size={13} />
@@ -5352,20 +6129,26 @@ Warm regards,
                           </button>
                           <select
                             value={tb.status}
+                            disabled={currentStepIdx < 0}
                             onChange={(e) => updateStatus(tb.id, e.target.value as BookingStatus)}
-                            className="bg-white border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:ring-1 focus:ring-amber-500 shadow-2xs"
+                            className="bg-white border border-gray-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:ring-1 focus:ring-amber-500 shadow-2xs disabled:opacity-60 disabled:cursor-not-allowed"
                           >
                             {STATUS_FLOW.map((s, i) => (
                               <option key={s} value={s}>
                                 {i + 1}. {STATUS_LABELS[s]}
                               </option>
                             ))}
-                            <option value="cancelled">Cancelled</option>
+                            {tb.status === 'cancellation_pending' && (
+                              <option value="cancellation_pending">Cancellation Pending Approval</option>
+                            )}
+                            {tb.status === 'cancelled' && (
+                              <option value="cancelled">Cancelled &amp; Closed</option>
+                            )}
                           </select>
                           <button
                             onClick={() => handleGoForwardStatus(tb.id)}
-                            disabled={currentStepIdx === STATUS_FLOW.length - 1}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1 transition-all ${currentStepIdx === STATUS_FLOW.length - 1 ? 'bg-gray-100 text-gray-300 border-gray-200 cursor-not-allowed' : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'}`}
+                            disabled={currentStepIdx < 0 || currentStepIdx === STATUS_FLOW.length - 1}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1 transition-all ${currentStepIdx < 0 || currentStepIdx === STATUS_FLOW.length - 1 ? 'bg-gray-100 text-gray-300 border-gray-200 cursor-not-allowed' : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'}`}
                             title="Move forward to next status"
                           >
                             Next
@@ -5664,8 +6447,8 @@ Warm regards,
                 {/* Back Arrow button to go one step back in workflow status */}
                 <button
                   onClick={() => handleGoBackStatus(selectedBooking.id)}
-                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) === 0}
-                  className={`p-1.5 rounded-lg transition-colors ${STATUS_FLOW.indexOf(selectedBooking.status) === 0 ? 'text-gray-200 cursor-not-allowed' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
+                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) <= 0}
+                  className={`p-1.5 rounded-lg transition-colors ${STATUS_FLOW.indexOf(selectedBooking.status) <= 0 ? 'text-gray-200 cursor-not-allowed' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
                   title="Move back to previous status"
                 >
                   <Icon name="ArrowLeftIcon" size={18} />
@@ -5673,8 +6456,8 @@ Warm regards,
                 {/* Forward Arrow button to go one step forward in workflow status */}
                 <button
                   onClick={() => handleGoForwardStatus(selectedBooking.id)}
-                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1}
-                  className={`p-1.5 rounded-lg transition-colors ${STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1 ? 'text-gray-200 cursor-not-allowed' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
+                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) < 0 || STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1}
+                  className={`p-1.5 rounded-lg transition-colors ${STATUS_FLOW.indexOf(selectedBooking.status) < 0 || STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1 ? 'text-gray-200 cursor-not-allowed' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-100'}`}
                   title="Move forward to next status"
                 >
                   <Icon name="ArrowRightIcon" size={18} />
@@ -5711,84 +6494,251 @@ Warm regards,
                     <span className={`w-2 h-2 rounded-full ${STATUS_DOT[selectedBooking.status]}`} />
                     {STATUS_LABELS[selectedBooking.status]}
                   </span>
-                  <select
-                    value={selectedBooking.status}
-                    onChange={(e) => updateStatus(selectedBooking.id, e.target.value as BookingStatus)}
-                    className="bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs font-semibold text-gray-700 focus:outline-none focus:ring-1 focus:ring-amber-500 shadow-2xs"
-                    title="Jump directly to any workflow stage"
-                  >
-                    {STATUS_FLOW.map((s, idx) => (
-                      <option key={s} value={s}>
-                        {idx + 1}. {STATUS_LABELS[s]}
-                      </option>
-                    ))}
-                  </select>
+                  {selectedBooking.status !== 'cancelled' && selectedBooking.status !== 'cancellation_pending' && (
+                    <select
+                      value={selectedBooking.status}
+                      onChange={(e) => updateStatus(selectedBooking.id, e.target.value as BookingStatus)}
+                      className="bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs font-semibold text-gray-700 focus:outline-none focus:ring-1 focus:ring-amber-500 shadow-2xs"
+                      title="Jump directly to any workflow stage"
+                    >
+                      {STATUS_FLOW.map((s, idx) => (
+                        <option key={s} value={s}>
+                          {idx + 1}. {STATUS_LABELS[s]}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
-                <span className="text-xs text-gray-400 font-medium">Step {STATUS_FLOW.indexOf(selectedBooking.status) + 1} of {STATUS_FLOW.length}</span>
+                <span className="text-xs text-gray-400 font-medium">
+                  {selectedBooking.status === 'cancellation_pending'
+                    ? 'Awaiting Super Admin Approval'
+                    : selectedBooking.status === 'cancelled'
+                    ? 'Closed (Cancelled)'
+                    : `Step ${STATUS_FLOW.indexOf(selectedBooking.status) + 1} of ${STATUS_FLOW.length}`}
+                </span>
               </div>
               <div className="w-full bg-gray-200 rounded-full h-1.5">
-                <div className="h-1.5 rounded-full transition-all duration-500" style={{ width: `${((STATUS_FLOW.indexOf(selectedBooking.status) + 1) / STATUS_FLOW.length) * 100}%`, background: 'linear-gradient(90deg, #C8860A, #F0A830)' }} />
+                <div
+                  className="h-1.5 rounded-full transition-all duration-500"
+                  style={{
+                    width:
+                      selectedBooking.status === 'cancelled' || selectedBooking.status === 'cancellation_pending'
+                        ? '100%'
+                        : `${((STATUS_FLOW.indexOf(selectedBooking.status) + 1) / STATUS_FLOW.length) * 100}%`,
+                    background:
+                      selectedBooking.status === 'cancelled'
+                        ? '#E11D48'
+                        : selectedBooking.status === 'cancellation_pending'
+                        ? '#F97316'
+                        : 'linear-gradient(90deg, #C8860A, #F0A830)',
+                  }}
+                />
               </div>
             </div>
 
             <div className="flex-1 overflow-auto p-5 space-y-5">
-              {/* Cancellation Status Banner (When order is cancelled) */}
-              {selectedBooking.status === 'cancelled' && (
-                <div className="bg-rose-50 border-2 border-rose-200 rounded-2xl p-4 shadow-sm space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 text-rose-900 font-bold text-sm">
-                      <Icon name="XCircleIcon" size={20} className="text-rose-600" />
-                      <span>This Order is Cancelled</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRestoreBooking(selectedBooking.id)}
-                      className="text-[11px] font-bold text-gray-700 hover:text-gray-900 bg-white hover:bg-gray-100 border border-gray-300 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
-                      title="Reopen and restore this booking"
-                    >
-                      <Icon name="ArrowPathIcon" size={12} />
-                      <span>Restore Order</span>
-                    </button>
-                  </div>
+              {/* Pending Super Admin Cancellation Approval Banner */}
+              {selectedBooking.status === 'cancellation_pending' && (() => {
+                const d = selectedBooking.cancellationDetails;
+                const paidSummary = getBookingPaidSummary(selectedBooking);
+                const totalPaid = d?.totalPaid ?? paidSummary.totalPaid;
+                const refundAmt = d?.refundAmount ?? 0;
+                const forfeitedAmt = d?.forfeitedAmount ?? Math.max(0, totalPaid - refundAmt);
+                const badgeInfo = getRefundStatusBadgeInfo(d?.refundStatus);
+                const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
 
-                  <div className="bg-white rounded-xl p-3 border border-rose-100 space-y-1.5 text-xs text-rose-950">
-                    <div className="flex justify-between">
-                      <span className="text-gray-500 font-medium">Reason for Cancellation:</span>
-                      <span className="font-bold text-rose-900">{selectedBooking.cancellationDetails?.reason || 'Cancelled by client request'}</span>
+                return (
+                  <div className="bg-orange-50 border-2 border-orange-300 rounded-2xl p-4 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 text-orange-950 font-bold text-sm">
+                        <Icon name="ClockIcon" size={20} className="text-orange-600" />
+                        <span>Cancellation Pending Super Admin Approval</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenCancellationModal(selectedBooking)}
+                        className="text-[11px] font-bold text-amber-800 hover:text-amber-950 bg-white hover:bg-amber-50 border border-amber-300 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
+                      >
+                        <Icon name="PencilSquareIcon" size={12} />
+                        <span>Edit Refund / Notes</span>
+                      </button>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-500 font-medium">Advance Amount Paid:</span>
-                      <span className="font-bold text-gray-800">
-                        {selectedBooking.cancellationDetails?.advancePaid || selectedBooking.deposit > 0
-                          ? `£${(selectedBooking.cancellationDetails?.advancePaid ?? selectedBooking.deposit).toLocaleString()} (${selectedBooking.cancellationDetails?.depositMethod || selectedBooking.paymentMethodDeposit || 'Paid'})`
-                          : '£0 / No advance received'}
-                      </span>
-                    </div>
-                    {selectedBooking.cancellationDetails?.cancelledAt && (
+
+                    <div className="bg-white rounded-xl p-3 border border-orange-200 space-y-1.5 text-xs text-gray-800">
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-500 font-medium">Refund Status:</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${badgeInfo.cls}`}>
+                          {badgeInfo.label}
+                        </span>
+                      </div>
                       <div className="flex justify-between">
-                        <span className="text-gray-500 font-medium">Cancelled On:</span>
-                        <span className="text-gray-700">{new Date(selectedBooking.cancellationDetails.cancelledAt).toLocaleString('en-GB')}</span>
+                        <span className="text-gray-500 font-medium">Total Paid by Customer:</span>
+                        <span className="font-bold text-gray-900">£{totalPaid.toLocaleString()}</span>
                       </div>
-                    )}
-                    {selectedBooking.cancellationDetails?.notes && (
-                      <div className="border-t border-rose-50 pt-1 mt-1 text-[11px] text-gray-600 italic">
-                        "{selectedBooking.cancellationDetails.notes}"
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Proposed Refund Amount:</span>
+                        <span className="font-bold text-emerald-700">
+                          £{refundAmt.toLocaleString()}
+                          {d?.refundMethod && d.refundMethod !== 'N/A' ? ` (${d.refundMethod})` : ''}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Retained / Forfeited Amount:</span>
+                        <span className="font-bold text-rose-700">£{forfeitedAmt.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Cancellation Reason:</span>
+                        <span className="font-semibold text-gray-900">{d?.reason || 'N/A'}</span>
+                      </div>
+                      {d?.refundReference && (
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 font-medium">Refund Reference:</span>
+                          <span className="font-semibold text-gray-800">{d.refundReference}</span>
+                        </div>
+                      )}
+                      {d?.requestedBy && (
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 font-medium">Requested By:</span>
+                          <span className="text-gray-700">
+                            {d.requestedBy}
+                            {d.requestedAt ? ` • ${new Date(d.requestedAt).toLocaleString('en-GB')}` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {d?.notes && (
+                        <div className="border-t border-orange-100 pt-1.5 mt-1 text-[11px] text-amber-950 bg-amber-50/70 p-2 rounded-lg">
+                          <strong>Notes:</strong> {d.notes}
+                        </div>
+                      )}
+                    </div>
+
+                    {isSuperAdmin ? (
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCancellationApproval(selectedBooking.id, false)}
+                          className="flex-1 py-2 rounded-xl text-xs font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-300 transition-colors flex items-center justify-center gap-1"
+                        >
+                          <Icon name="XMarkIcon" size={14} />
+                          Reject &amp; Restore
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancellationApproval(selectedBooking.id, true)}
+                          className="flex-1 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition-colors shadow-sm flex items-center justify-center gap-1"
+                        >
+                          <Icon name="CheckBadgeIcon" size={15} />
+                          Approve &amp; Close Order
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-center text-xs font-semibold text-orange-900 bg-orange-100/80 border border-orange-200 rounded-xl py-2 px-3">
+                        ⏳ Waiting for Super Admin approval before this order completely closes.
                       </div>
                     )}
                   </div>
+                );
+              })()}
 
-                  <a
-                    href={buildWhatsAppLink(selectedBooking.phone, buildCancellationWhatsAppText(selectedBooking))}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="w-full flex items-center justify-center gap-1.5 text-xs font-semibold py-2 rounded-xl text-white shadow-2xs transition-colors hover:bg-emerald-600"
-                    style={{ background: '#25D366' }}
-                  >
-                    <Icon name="ChatBubbleLeftRightIcon" size={14} />
-                    <span>Send Cancellation Notice via WhatsApp</span>
-                  </a>
-                </div>
-              )}
+              {/* Cancellation Status Banner (When order is approved cancelled & closed) */}
+              {selectedBooking.status === 'cancelled' && (() => {
+                const d = selectedBooking.cancellationDetails;
+                const paidSummary = getBookingPaidSummary(selectedBooking);
+                const totalPaid = d?.totalPaid ?? d?.advancePaid ?? paidSummary.totalPaid;
+                const refundAmt = d?.refundAmount ?? 0;
+                const forfeitedAmt = d?.forfeitedAmount ?? Math.max(0, totalPaid - refundAmt);
+                const badgeInfo = getRefundStatusBadgeInfo(d?.refundStatus);
+
+                return (
+                  <div className="bg-rose-50 border-2 border-rose-200 rounded-2xl p-4 shadow-sm space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 text-rose-900 font-bold text-sm">
+                        <Icon name="XCircleIcon" size={20} className="text-rose-600" />
+                        <span>Order Cancelled &amp; Closed</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreBooking(selectedBooking.id)}
+                        className="text-[11px] font-bold text-gray-700 hover:text-gray-900 bg-white hover:bg-gray-100 border border-gray-300 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
+                        title="Reopen and restore this booking"
+                      >
+                        <Icon name="ArrowPathIcon" size={12} />
+                        <span>Restore Order</span>
+                      </button>
+                    </div>
+
+                    <div className="bg-white rounded-xl p-3 border border-rose-100 space-y-1.5 text-xs text-rose-950">
+                      <div className="flex justify-between items-center">
+                        <span className="text-gray-500 font-medium">Refund Status:</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${badgeInfo.cls}`}>
+                          {badgeInfo.label}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Total Paid:</span>
+                        <span className="font-bold text-gray-900">£{totalPaid.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Refunded Amount:</span>
+                        <span className="font-bold text-emerald-700">
+                          £{refundAmt.toLocaleString()}
+                          {d?.refundMethod && d.refundMethod !== 'N/A' ? ` (${d.refundMethod})` : ''}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Retained / Forfeited:</span>
+                        <span className="font-bold text-rose-700">£{forfeitedAmt.toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-gray-500 font-medium">Reason for Cancellation:</span>
+                        <span className="font-bold text-rose-900">{d?.reason || 'Cancelled by client request'}</span>
+                      </div>
+                      {d?.refundReference && (
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 font-medium">Refund Reference:</span>
+                          <span className="text-gray-800 font-semibold">{d.refundReference}</span>
+                        </div>
+                      )}
+                      {d?.approvedBy && (
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 font-medium">Approved By Super Admin:</span>
+                          <span className="font-semibold text-emerald-800">
+                            {d.approvedBy}
+                            {d.approvedAt ? ` (${new Date(d.approvedAt).toLocaleString('en-GB')})` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {d?.cancelledAt && (
+                        <div className="flex justify-between">
+                          <span className="text-gray-500 font-medium">Closed On:</span>
+                          <span className="text-gray-700">{new Date(d.cancelledAt).toLocaleString('en-GB')}</span>
+                        </div>
+                      )}
+                      {d?.notes && (
+                        <div className="border-t border-rose-50 pt-1.5 mt-1 text-[11px] text-gray-700 bg-rose-50/40 p-2 rounded-lg">
+                          <strong>Notes:</strong> "{d.notes}"
+                        </div>
+                      )}
+                      {d?.approvalNotes && (
+                        <div className="text-[11px] text-emerald-800 bg-emerald-50/60 p-2 rounded-lg">
+                          <strong>Super Admin Sign-off Note:</strong> "{d.approvalNotes}"
+                        </div>
+                      )}
+                    </div>
+
+                    <a
+                      href={buildWhatsAppLink(selectedBooking.phone, buildCancellationWhatsAppText(selectedBooking))}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full flex items-center justify-center gap-1.5 text-xs font-semibold py-2 rounded-xl text-white shadow-2xs transition-colors hover:bg-emerald-600"
+                      style={{ background: '#25D366' }}
+                    >
+                      <Icon name="ChatBubbleLeftRightIcon" size={14} />
+                      <span>Send Cancellation &amp; Refund Notice via WhatsApp</span>
+                    </a>
+                  </div>
+                );
+              })()}
 
               {/* 3 PDFs System Card */}
               <div className="bg-gradient-to-br from-amber-50/70 via-white to-gray-50 rounded-2xl p-4 border border-amber-200/80 shadow-xs space-y-3">
@@ -7729,50 +8679,52 @@ Warm regards,
             {/* Action footer */}
             <div className="p-5 border-t border-gray-200 flex-shrink-0 space-y-3 bg-gray-50/50">
               {/* Quick Stage Controls */}
-              <div className="flex items-center justify-between gap-2 p-2 bg-white rounded-xl border border-gray-200 shadow-2xs">
-                <button
-                  type="button"
-                  onClick={() => handleGoBackStatus(selectedBooking.id)}
-                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) === 0}
-                  className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold border flex items-center justify-center gap-1 transition-all ${
-                    STATUS_FLOW.indexOf(selectedBooking.status) === 0
-                      ? 'bg-gray-50 text-gray-300 border-gray-100 cursor-not-allowed'
-                      : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'
-                  }`}
-                  title="Move booking back to previous stage"
-                >
-                  <Icon name="ArrowLeftIcon" size={13} />
-                  <span>Prev Stage</span>
-                </button>
+              {selectedBooking.status !== 'cancelled' && selectedBooking.status !== 'cancellation_pending' && (
+                <div className="flex items-center justify-between gap-2 p-2 bg-white rounded-xl border border-gray-200 shadow-2xs">
+                  <button
+                    type="button"
+                    onClick={() => handleGoBackStatus(selectedBooking.id)}
+                    disabled={STATUS_FLOW.indexOf(selectedBooking.status) === 0}
+                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold border flex items-center justify-center gap-1 transition-all ${
+                      STATUS_FLOW.indexOf(selectedBooking.status) === 0
+                        ? 'bg-gray-50 text-gray-300 border-gray-100 cursor-not-allowed'
+                        : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'
+                    }`}
+                    title="Move booking back to previous stage"
+                  >
+                    <Icon name="ArrowLeftIcon" size={13} />
+                    <span>Prev Stage</span>
+                  </button>
 
-                <select
-                  value={selectedBooking.status}
-                  onChange={(e) => updateStatus(selectedBooking.id, e.target.value as BookingStatus)}
-                  className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:ring-1 focus:ring-amber-500"
-                  title="Jump directly to any workflow stage"
-                >
-                  {STATUS_FLOW.map((s, idx) => (
-                    <option key={s} value={s}>
-                      {idx + 1}. {STATUS_LABELS[s]}
-                    </option>
-                  ))}
-                </select>
+                  <select
+                    value={selectedBooking.status}
+                    onChange={(e) => updateStatus(selectedBooking.id, e.target.value as BookingStatus)}
+                    className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-1.5 text-xs font-bold text-gray-800 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    title="Jump directly to any workflow stage"
+                  >
+                    {STATUS_FLOW.map((s, idx) => (
+                      <option key={s} value={s}>
+                        {idx + 1}. {STATUS_LABELS[s]}
+                      </option>
+                    ))}
+                  </select>
 
-                <button
-                  type="button"
-                  onClick={() => handleGoForwardStatus(selectedBooking.id)}
-                  disabled={STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1}
-                  className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold border flex items-center justify-center gap-1 transition-all ${
-                    STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1
-                      ? 'bg-gray-50 text-gray-300 border-gray-100 cursor-not-allowed'
-                      : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'
-                  }`}
-                  title="Move booking forward to next stage"
-                >
-                  <span>Next Stage</span>
-                  <Icon name="ArrowRightIcon" size={13} />
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => handleGoForwardStatus(selectedBooking.id)}
+                    disabled={STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1}
+                    className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-bold border flex items-center justify-center gap-1 transition-all ${
+                      STATUS_FLOW.indexOf(selectedBooking.status) === STATUS_FLOW.length - 1
+                        ? 'bg-gray-50 text-gray-300 border-gray-100 cursor-not-allowed'
+                        : 'bg-white hover:bg-amber-50 text-amber-800 border-amber-300 shadow-2xs'
+                    }`}
+                    title="Move booking forward to next stage"
+                  >
+                    <span>Next Stage</span>
+                    <Icon name="ArrowRightIcon" size={13} />
+                  </button>
+                </div>
+              )}
               {selectedBooking.status === 'new_enquiry' && (
                 <div className="flex gap-2">
                   <button onClick={() => { updateStatus(selectedBooking.id, 'menu_sent'); setShowMenuPanel(true); }}
@@ -8012,17 +8964,58 @@ Warm regards,
                 </div>
               )}
 
+              {selectedBooking.status === 'cancellation_pending' && (() => {
+                const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
+                return (
+                  <div className="space-y-2">
+                    {isSuperAdmin ? (
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleCancellationApproval(selectedBooking.id, false)}
+                          className="flex-1 py-2.5 rounded-xl text-xs font-bold text-rose-700 bg-white hover:bg-rose-50 border border-rose-300 flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Icon name="XMarkIcon" size={14} />
+                          Reject &amp; Restore
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancellationApproval(selectedBooking.id, true)}
+                          className="flex-1 py-2.5 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 flex items-center justify-center gap-1.5 transition-colors shadow-sm"
+                        >
+                          <Icon name="CheckBadgeIcon" size={15} />
+                          Approve &amp; Close Order
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-center gap-2 py-2.5 text-orange-900 font-bold text-xs bg-orange-50 rounded-xl border border-orange-300">
+                        <Icon name="ClockIcon" size={16} className="text-orange-600" />
+                        Awaiting Super Admin Approval to Close Order
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCancellationModal(selectedBooking)}
+                      className="w-full py-2 rounded-xl text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <Icon name="PencilSquareIcon" size={14} />
+                      Edit Refund Amount / Cancellation Notes
+                    </button>
+                  </div>
+                );
+              })()}
+
               {/* Cancellation button in Drawer Action Footer */}
-              {selectedBooking.status !== 'cancelled' && (
+              {selectedBooking.status !== 'cancelled' && selectedBooking.status !== 'cancellation_pending' && (
                 <div className="pt-2 border-t border-gray-200">
                   <button
                     type="button"
                     onClick={() => handleOpenCancellationModal(selectedBooking)}
                     className="w-full py-2.5 rounded-xl text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-300 flex items-center justify-center gap-1.5 transition-colors shadow-2xs"
-                    title="Cancel this booking or order"
+                    title="Cancel this booking or order and track refund"
                   >
                     <Icon name="XCircleIcon" size={15} />
-                    <span>Cancel This Order</span>
+                    <span>Cancel This Order &amp; Track Refund</span>
                   </button>
                 </div>
               )}
@@ -8151,262 +9144,431 @@ Warm regards,
         </div>
       )}
 
-      {/* ─── ORDER CANCELLATION MODAL (MANUAL & WEBSITE BOOKING ORDERS) ─── */}
-      {cancellationModalBooking && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg border border-gray-200 overflow-hidden flex flex-col my-auto max-h-[90vh]">
-            {cancellationModalBooking.status === 'cancelled' ? (
-              /* Already Cancelled: View Audit & Options */
-              <>
-                <div className="bg-gradient-to-r from-rose-900 via-rose-800 to-rose-900 text-white p-5 flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center text-rose-200">
-                      <Icon name="XCircleIcon" size={24} />
-                    </div>
-                    <div>
-                      <h3 className="font-bold text-base leading-tight">Cancelled Booking Record</h3>
-                      <p className="text-xs text-rose-200 mt-0.5">Order #{cancellationModalBooking.id.slice(0, 10)} · {cancellationModalBooking.name}</p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setCancellationModalBooking(null)}
-                    className="text-white/70 hover:text-white p-1 rounded-lg hover:bg-white/10 transition-colors"
-                  >
-                    <Icon name="XMarkIcon" size={20} />
-                  </button>
-                </div>
+      {/* ─── ORDER CANCELLATION & REFUND MODAL (MANUAL & WEBSITE BOOKING ORDERS) ─── */}
+      {cancellationModalBooking && (() => {
+        const paidSummary = getBookingPaidSummary(cancellationModalBooking);
+        const totalPaid = cancellationModalBooking.cancellationDetails?.totalPaid ?? paidSummary.totalPaid;
+        const parsedRefundInput = Math.max(0, Math.min(totalPaid, parseFloat(cancellationRefundAmount) || 0));
+        const previewRefundAmt =
+          cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment'
+            ? 0
+            : cancellationRefundStatus === 'refunded'
+            ? totalPaid
+            : parsedRefundInput;
+        const previewForfeitedAmt = Math.max(0, totalPaid - previewRefundAmt);
+        const isSuperAdmin = !currentUser?.role || currentUser?.role === 'Super Admin';
+        const existing = cancellationModalBooking.cancellationDetails;
 
-                <div className="p-5 overflow-y-auto space-y-4 text-xs">
-                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 space-y-2.5">
-                    <div className="font-bold text-rose-900 text-sm flex items-center gap-2">
-                      <Icon name="ExclamationTriangleIcon" size={16} className="text-rose-600" />
-                      This booking was cancelled
-                    </div>
-                    <div className="space-y-1.5 text-gray-700">
-                      {cancellationModalBooking.cancellationDetails?.cancelledAt && (
-                        <div><strong className="text-gray-900">Cancelled On:</strong> {new Date(cancellationModalBooking.cancellationDetails.cancelledAt).toLocaleString('en-GB')}</div>
-                      )}
-                      <div><strong className="text-gray-900">Cancelled By:</strong> {cancellationModalBooking.cancellationDetails?.cancelledBy || 'Administrator'}</div>
-                      <div><strong className="text-gray-900">Reason:</strong> {cancellationModalBooking.cancellationDetails?.reason || 'Client requested cancellation'}</div>
-                      <div>
-                        <strong className="text-gray-900">Advance Amount Paid:</strong>{' '}
-                        {cancellationModalBooking.cancellationDetails?.advancePaid && cancellationModalBooking.cancellationDetails.advancePaid > 0
-                          ? `£${cancellationModalBooking.cancellationDetails.advancePaid.toLocaleString()} (${cancellationModalBooking.cancellationDetails.depositMethod || 'Received'})`
-                          : '£0 (No advance paid)'}
+        return (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl border border-gray-200 overflow-hidden flex flex-col my-auto max-h-[92vh]">
+              {cancellationModalBooking.status === 'cancelled' ? (
+                /* Already Cancelled & Closed: Full Refund & Approval Audit */
+                <>
+                  <div className="bg-gradient-to-r from-rose-900 via-rose-800 to-rose-900 text-white p-5 flex items-center justify-between">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center text-rose-200">
+                        <Icon name="XCircleIcon" size={24} />
                       </div>
-                      {cancellationModalBooking.cancellationDetails?.notes && (
-                        <div><strong className="text-gray-900">Remarks:</strong> {cancellationModalBooking.cancellationDetails.notes}</div>
-                      )}
+                      <div>
+                        <h3 className="font-bold text-base leading-tight">Cancelled &amp; Closed Record</h3>
+                        <p className="text-xs text-rose-200 mt-0.5">
+                          Order #{cancellationModalBooking.id.slice(0, 10)} · {cancellationModalBooking.name}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-
-                  <div className="bg-gray-50 rounded-xl p-3 border border-gray-200 grid grid-cols-2 gap-2 text-gray-700">
-                    <div>
-                      <span className="text-gray-400 block text-[10px] uppercase font-bold">Event & Date</span>
-                      <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.eventType}</span>
-                      <span className="block text-[11px] text-gray-500">{cancellationModalBooking.date} ({cancellationModalBooking.time})</span>
-                    </div>
-                    <div>
-                      <span className="text-gray-400 block text-[10px] uppercase font-bold">Guests & Package</span>
-                      <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.adults ?? cancellationModalBooking.guests} Guests</span>
-                      <span className="block text-[11px] text-gray-500">{cancellationModalBooking.selectedMenu || cancellationModalBooking.package}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="p-4 bg-gray-50 border-t border-gray-200 flex items-center justify-between gap-3">
-                  <a
-                    href={buildWhatsAppLink(cancellationModalBooking.phone, buildCancellationWhatsAppText(cancellationModalBooking))}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-white shadow-2xs hover:brightness-105"
-                    style={{ background: '#25D366' }}
-                  >
-                    <Icon name="ChatBubbleLeftRightIcon" size={14} />
-                    <span>Send Cancellation WhatsApp</span>
-                  </a>
-                  <div className="flex items-center gap-2">
                     <button
-                      type="button"
-                      onClick={() => {
-                        const bId = cancellationModalBooking.id;
-                        setCancellationModalBooking(null);
-                        handleRestoreBooking(bId);
-                      }}
-                      className="px-3 py-2 rounded-xl text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors"
-                    >
-                      Restore Booking
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setCancellationModalBooking(null)}
-                      className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 transition-colors"
+                      className="text-white/70 hover:text-white p-1 rounded-lg hover:bg-white/10 transition-colors"
                     >
-                      Close
+                      <Icon name="XMarkIcon" size={20} />
                     </button>
                   </div>
-                </div>
-              </>
-            ) : (
-              /* Active Booking: Professional Centered Confirmation Dialog */
-              <>
-                {/* Header */}
-                <div className="p-6 pb-4 border-b border-gray-100 flex items-start gap-4">
-                  <div className="w-12 h-12 rounded-2xl bg-rose-100 border border-rose-200 flex items-center justify-center text-rose-600 flex-shrink-0">
-                    <Icon name="ExclamationTriangleIcon" size={24} />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <h3 className="font-bold text-base text-gray-900 leading-tight">Confirm Booking Cancellation</h3>
-                    <p className="text-xs text-gray-500 mt-1">
-                      Are you sure you want to cancel the booking for <strong className="text-gray-900">{cancellationModalBooking.name}</strong>?
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => setCancellationModalBooking(null)}
-                    className="text-gray-400 hover:text-gray-600 p-1.5 rounded-lg hover:bg-gray-100 transition-colors"
-                  >
-                    <Icon name="XMarkIcon" size={18} />
-                  </button>
-                </div>
 
-                {/* Modal Body */}
-                <div className="p-6 py-4 overflow-y-auto space-y-4 text-xs">
-                  {/* Order summary card */}
-                  <div className="bg-gray-50 rounded-xl p-3 border border-gray-200 grid grid-cols-2 gap-2 text-gray-700">
-                    <div>
-                      <span className="text-gray-400 block text-[10px] uppercase font-bold">Event & Date</span>
-                      <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.eventType}</span>
-                      <span className="block text-[11px] text-gray-500">{cancellationModalBooking.date} ({cancellationModalBooking.time})</span>
-                    </div>
-                    <div>
-                      <span className="text-gray-400 block text-[10px] uppercase font-bold">Guests & Package</span>
-                      <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.adults ?? cancellationModalBooking.guests} Guests</span>
-                      <span className="block text-[11px] text-gray-500">{cancellationModalBooking.selectedMenu || cancellationModalBooking.package}</span>
-                    </div>
-                  </div>
+                  <div className="p-5 overflow-y-auto space-y-4 text-xs">
+                    <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="font-bold text-rose-900 text-sm flex items-center gap-2">
+                          <Icon name="CheckBadgeIcon" size={16} className="text-rose-600" />
+                          Order Cancelled &amp; Closed
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${getRefundStatusBadgeInfo(existing?.refundStatus).cls}`}>
+                          {getRefundStatusBadgeInfo(existing?.refundStatus).label}
+                        </span>
+                      </div>
 
-                  {/* Advance Paid Information Section */}
-                  <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-amber-950 flex items-center gap-1.5 text-xs">
-                        <Icon name="BanknotesIcon" size={15} className="text-amber-700" />
-                        Advance / Deposit Amount Details
-                      </span>
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                        cancellationModalBooking.depositPaid && cancellationModalBooking.deposit > 0
-                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                          : 'bg-gray-100 text-gray-600 border border-gray-200'
-                      }`}>
-                        {cancellationModalBooking.depositPaid && cancellationModalBooking.deposit > 0 ? '✓ Advance Received' : 'No Advance Paid'}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 border-t border-amber-200/60 text-xs">
-                      <span className="text-amber-900 font-medium">Advance Amount Paid:</span>
-                      <span className="text-base font-extrabold text-amber-950">
-                        {cancellationModalBooking.depositPaid && cancellationModalBooking.deposit > 0
-                          ? `£${cancellationModalBooking.deposit.toLocaleString()}`
-                          : '£0'}
-                      </span>
-                    </div>
-
-                    {cancellationModalBooking.depositPaid && (
-                      <div className="text-[11px] text-amber-800 space-y-0.5">
-                        <div>• Payment Method: <strong>{cancellationModalBooking.paymentMethodDeposit || 'Bank Transfer'}</strong></div>
-                        {cancellationModalBooking.paymentProofDeposit && (
-                          <div className="pt-0.5">
-                            <button
-                              type="button"
-                              onClick={() => openImagePreview(cancellationModalBooking.paymentProofDeposit, 'Advance Payment Proof')}
-                              className="text-[#C8860A] underline font-bold hover:text-amber-800 inline-flex items-center gap-1"
-                            >
-                              <Icon name="PhotoIcon" size={12} /> View advance payment screenshot
-                            </button>
+                      <div className="bg-white rounded-lg p-3 border border-rose-100 space-y-1.5 text-gray-700">
+                        <div className="flex justify-between">
+                          <strong className="text-gray-900">Total Received:</strong>
+                          <span className="font-bold text-gray-900">£{(existing?.totalPaid ?? existing?.advancePaid ?? 0).toLocaleString()}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <strong className="text-gray-900">Refund Amount:</strong>
+                          <span className="font-bold text-emerald-700">
+                            £{(existing?.refundAmount ?? 0).toLocaleString()}
+                            {existing?.refundMethod && existing.refundMethod !== 'N/A' ? ` (${existing.refundMethod})` : ''}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <strong className="text-gray-900">Retained / Forfeited:</strong>
+                          <span className="font-bold text-rose-700">
+                            £{(existing?.forfeitedAmount ?? Math.max(0, (existing?.totalPaid ?? existing?.advancePaid ?? 0) - (existing?.refundAmount ?? 0))).toLocaleString()}
+                          </span>
+                        </div>
+                        {existing?.refundReference && (
+                          <div className="flex justify-between">
+                            <strong className="text-gray-900">Refund Reference:</strong>
+                            <span>{existing.refundReference}</span>
                           </div>
                         )}
                       </div>
-                    )}
+
+                      <div className="space-y-1 text-gray-700">
+                        <div><strong className="text-gray-900">Reason:</strong> {existing?.reason || 'Client requested cancellation'}</div>
+                        <div><strong className="text-gray-900">Requested By:</strong> {existing?.requestedBy || existing?.cancelledBy || 'Administrator'}</div>
+                        {existing?.approvedBy && (
+                          <div>
+                            <strong className="text-gray-900">Approved By Super Admin:</strong> {existing.approvedBy}
+                            {existing.approvedAt ? ` (${new Date(existing.approvedAt).toLocaleString('en-GB')})` : ''}
+                          </div>
+                        )}
+                        {existing?.cancelledAt && (
+                          <div><strong className="text-gray-900">Closed On:</strong> {new Date(existing.cancelledAt).toLocaleString('en-GB')}</div>
+                        )}
+                        {existing?.notes && (
+                          <div><strong className="text-gray-900">Remarks / Notes:</strong> {existing.notes}</div>
+                        )}
+                        {existing?.approvalNotes && (
+                          <div><strong className="text-gray-900">Admin Sign-off Note:</strong> {existing.approvalNotes}</div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="bg-gray-50 rounded-xl p-3 border border-gray-200 grid grid-cols-2 gap-2 text-gray-700">
+                      <div>
+                        <span className="text-gray-400 block text-[10px] uppercase font-bold">Event &amp; Date</span>
+                        <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.eventType}</span>
+                        <span className="block text-[11px] text-gray-500">{cancellationModalBooking.date} ({cancellationModalBooking.time})</span>
+                      </div>
+                      <div>
+                        <span className="text-gray-400 block text-[10px] uppercase font-bold">Guests &amp; Package</span>
+                        <span className="font-bold text-gray-900 text-xs">{cancellationModalBooking.adults ?? cancellationModalBooking.guests} Guests</span>
+                        <span className="block text-[11px] text-gray-500">{cancellationModalBooking.selectedMenu || cancellationModalBooking.package}</span>
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Cancellation Reason Selection */}
-                  <div className="space-y-1.5">
-                    <label className="block font-bold text-gray-800 text-xs">
-                      Reason for Cancellation <span className="text-rose-500">*</span>
-                    </label>
-                    <select
-                      value={cancellationReason}
-                      onChange={(e) => setCancellationReason(e.target.value)}
-                      className="w-full border border-gray-300 rounded-xl p-2.5 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-rose-500 font-medium"
+                  <div className="p-4 bg-gray-50 border-t border-gray-200 flex items-center justify-between gap-3 flex-wrap">
+                    <a
+                      href={buildWhatsAppLink(cancellationModalBooking.phone, buildCancellationWhatsAppText(cancellationModalBooking))}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-white shadow-2xs hover:brightness-105"
+                      style={{ background: '#25D366' }}
                     >
-                      <option value="Client requested cancellation">Client requested cancellation</option>
-                      <option value="Change of event plans / personal reasons">Change of event plans / personal reasons</option>
-                      <option value="Event postponed indefinitely">Event postponed indefinitely</option>
-                      <option value="Budget / Financial constraints">Budget / Financial constraints</option>
-                      <option value="Scheduling / Venue capacity conflict">Scheduling / Venue capacity conflict</option>
-                      <option value="Medical / Emergency circumstances">Medical / Emergency circumstances</option>
-                      <option value="Other">Other (Specify custom reason)</option>
-                    </select>
+                      <Icon name="ChatBubbleLeftRightIcon" size={14} />
+                      <span>Send Cancellation WhatsApp</span>
+                    </a>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const bId = cancellationModalBooking.id;
+                          setCancellationModalBooking(null);
+                          handleRestoreBooking(bId);
+                        }}
+                        className="px-3 py-2 rounded-xl text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors"
+                      >
+                        Restore Booking
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCancellationModalBooking(null)}
+                        className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 transition-colors"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                /* Active or Pending Booking: Cancellation + Refund Tracking + Super Admin Approval Flow */
+                <>
+                  {/* Header */}
+                  <div className="p-5 pb-4 border-b border-gray-100 flex items-start gap-4">
+                    <div className="w-11 h-11 rounded-2xl bg-rose-100 border border-rose-200 flex items-center justify-center text-rose-600 flex-shrink-0">
+                      <Icon name="ExclamationTriangleIcon" size={22} />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="font-bold text-base text-gray-900 leading-tight">
+                        {cancellationModalBooking.status === 'cancellation_pending'
+                          ? 'Update Cancellation & Refund Request'
+                          : 'Cancel Order & Record Refund'}
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-1">
+                        Booking for <strong className="text-gray-900">{cancellationModalBooking.name}</strong> • {cancellationModalBooking.eventType} ({cancellationModalBooking.date})
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => setCancellationModalBooking(null)}
+                      className="text-gray-400 hover:text-gray-600 p-1.5 rounded-lg hover:bg-gray-100 transition-colors"
+                    >
+                      <Icon name="XMarkIcon" size={18} />
+                    </button>
+                  </div>
 
-                    {cancellationReason === 'Other' && (
-                      <input
-                        type="text"
-                        value={cancellationCustomReason}
-                        onChange={(e) => setCancellationCustomReason(e.target.value)}
-                        placeholder="Enter specific cancellation reason..."
-                        className="w-full mt-2 border border-rose-300 rounded-xl p-2.5 text-xs text-gray-900 bg-rose-50/30 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                  {/* Modal Body */}
+                  <div className="p-5 py-4 overflow-y-auto space-y-4 text-xs">
+                    {/* Approval Policy Notice */}
+                    <div className="bg-orange-50 border border-orange-200 rounded-xl p-3 flex items-start gap-2.5 text-orange-950">
+                      <Icon name="ShieldCheckIcon" size={17} className="text-orange-600 flex-shrink-0 mt-0.5" />
+                      <div className="leading-relaxed">
+                        <strong>Super Admin Approval Required to Close:</strong> After recording the refund status, amount, and notes, status changes to{' '}
+                        <span className="font-bold text-orange-800">Cancellation Pending</span>. Only after Super Admin approves will the order completely close and move to Order History.
+                      </div>
+                    </div>
+
+                    {/* Paid Breakdown Summary */}
+                    <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-950 flex items-center gap-1.5 text-xs">
+                          <Icon name="BanknotesIcon" size={15} className="text-amber-700" />
+                          Received Payments Summary
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                            totalPaid > 0
+                              ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                              : 'bg-gray-100 text-gray-600 border border-gray-200'
+                          }`}
+                        >
+                          {totalPaid > 0 ? `✓ £${totalPaid.toLocaleString()} Paid` : 'No Payment Received'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1.5 border-t border-amber-200/60 text-[11px]">
+                        <div>
+                          <span className="text-amber-800 block">Advance / Deposit Paid</span>
+                          <strong className="text-amber-950">
+                            £{(paidSummary.isDepositPaid ? paidSummary.depositAmt : 0).toLocaleString()}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-amber-800 block">Final / Extras Paid</span>
+                          <strong className="text-amber-950">
+                            £{Math.max(0, totalPaid - (paidSummary.isDepositPaid ? paidSummary.depositAmt : 0)).toLocaleString()}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="text-amber-800 block">Total Paid (Refundable Cap)</span>
+                          <strong className="text-sm text-amber-950">£{totalPaid.toLocaleString()}</strong>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Refund Tracking Section */}
+                    <div className="bg-gray-50 border border-gray-200 rounded-xl p-3.5 space-y-3">
+                      <div className="font-bold text-gray-900 text-xs uppercase tracking-wide flex items-center justify-between">
+                        <span>Refund Tracking Details</span>
+                        {cancellationModalBooking.securityDeposit && cancellationModalBooking.securityDeposit > 0 ? (
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                            Incl. £{cancellationModalBooking.securityDeposit.toLocaleString()} Refundable Security Deposit
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-bold text-gray-700 mb-1">
+                            Refund Status <span className="text-rose-500">*</span>
+                          </label>
+                          <select
+                            value={cancellationRefundStatus}
+                            onChange={(e) => {
+                              const val = e.target.value as CancellationRefundStatus;
+                              setCancellationRefundStatus(val);
+                              if (val === 'refunded') {
+                                setCancellationRefundAmount(String(totalPaid));
+                              } else if (val === 'forfeited' || val === 'no_payment') {
+                                setCancellationRefundAmount('0');
+                              }
+                            }}
+                            className="w-full border border-gray-300 rounded-lg p-2 bg-white text-xs text-gray-900 font-semibold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          >
+                            <option value="refunded">Full Refund Issued (£{totalPaid.toLocaleString()})</option>
+                            <option value="partially_refunded">Partial Refund Issued</option>
+                            <option value="pending_refund">Pending Refund (To Be Processed)</option>
+                            <option value="forfeited">Forfeited / Non-Refundable (£0 Refund)</option>
+                            {totalPaid === 0 && <option value="no_payment">No Payment Received (£0)</option>}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block font-bold text-gray-700 mb-1">
+                            Refund Amount (£)
+                          </label>
+                          <div className="relative">
+                            <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500 font-bold">£</span>
+                            <input
+                              type="number"
+                              min="0"
+                              max={totalPaid}
+                              step="1"
+                              disabled={
+                                cancellationRefundStatus === 'forfeited' ||
+                                cancellationRefundStatus === 'no_payment' ||
+                                cancellationRefundStatus === 'refunded'
+                              }
+                              value={
+                                cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment'
+                                  ? '0'
+                                  : cancellationRefundStatus === 'refunded'
+                                  ? String(totalPaid)
+                                  : cancellationRefundAmount
+                              }
+                              onChange={(e) => setCancellationRefundAmount(e.target.value)}
+                              className="w-full pl-6 pr-2.5 py-2 border border-gray-300 rounded-lg text-xs font-bold text-gray-900 bg-white disabled:bg-gray-100 disabled:text-gray-600 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block font-bold text-gray-700 mb-1">
+                            Refund Method
+                          </label>
+                          <select
+                            disabled={cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment'}
+                            value={cancellationRefundMethod}
+                            onChange={(e) => setCancellationRefundMethod(e.target.value)}
+                            className="w-full border border-gray-300 rounded-lg p-2 bg-white text-xs text-gray-900 font-medium disabled:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          >
+                            <option value="Bank Transfer">Bank Transfer</option>
+                            <option value="Card Refund">Card Refund</option>
+                            <option value="Cash Refund">Cash Refund</option>
+                            <option value="Original Payment Method">Original Payment Method</option>
+                            <option value="Cheque">Cheque</option>
+                            <option value="N/A">N/A (Forfeited / No Payment)</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block font-bold text-gray-700 mb-1">
+                            Refund Reference / Txn ID (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            disabled={cancellationRefundStatus === 'forfeited' || cancellationRefundStatus === 'no_payment'}
+                            value={cancellationRefundRef}
+                            onChange={(e) => setCancellationRefundRef(e.target.value)}
+                            placeholder="e.g. REF-9021 / Bank Ref"
+                            className="w-full border border-gray-300 rounded-lg p-2 text-xs text-gray-900 bg-white disabled:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between bg-white rounded-lg px-3 py-2 border border-gray-200 text-[11px]">
+                        <span>
+                          Refund to Client: <strong className="text-emerald-700">£{previewRefundAmt.toLocaleString()}</strong>
+                        </span>
+                        <span>
+                          Retained / Forfeited: <strong className="text-rose-700">£{previewForfeitedAmt.toLocaleString()}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Cancellation Reason Selection */}
+                    <div className="space-y-1.5">
+                      <label className="block font-bold text-gray-800 text-xs">
+                        Reason for Cancellation <span className="text-rose-500">*</span>
+                      </label>
+                      <select
+                        value={cancellationReason}
+                        onChange={(e) => setCancellationReason(e.target.value)}
+                        className="w-full border border-gray-300 rounded-xl p-2.5 bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-rose-500 font-medium"
+                      >
+                        <option value="Client requested cancellation">Client requested cancellation</option>
+                        <option value="Change of event plans / personal reasons">Change of event plans / personal reasons</option>
+                        <option value="Event postponed indefinitely">Event postponed indefinitely</option>
+                        <option value="Budget / Financial constraints">Budget / Financial constraints</option>
+                        <option value="Scheduling / Venue capacity conflict">Scheduling / Venue capacity conflict</option>
+                        <option value="Medical / Emergency circumstances">Medical / Emergency circumstances</option>
+                        <option value="Other">Other (Specify custom reason)</option>
+                      </select>
+
+                      {cancellationReason === 'Other' && (
+                        <input
+                          type="text"
+                          value={cancellationCustomReason}
+                          onChange={(e) => setCancellationCustomReason(e.target.value)}
+                          placeholder="Enter specific cancellation reason..."
+                          className="w-full mt-2 border border-rose-300 rounded-xl p-2.5 text-xs text-gray-900 bg-rose-50/30 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                        />
+                      )}
+                    </div>
+
+                    {/* Cancellation & Refund Notes (Required) */}
+                    <div className="space-y-1.5">
+                      <label className="block font-bold text-gray-800 text-xs">
+                        Cancellation &amp; Refund Notes <span className="text-rose-500">*</span>
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={cancellationNotes}
+                        onChange={(e) => setCancellationNotes(e.target.value)}
+                        placeholder="Mention refund breakdown, customer agreement, status change notes for Super Admin approval..."
+                        className="w-full border border-gray-300 rounded-xl p-2.5 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
                       />
-                    )}
+                    </div>
                   </div>
 
-                  {/* Cancellation Remarks / Notes */}
-                  <div className="space-y-1.5">
-                    <label className="block font-bold text-gray-800 text-xs">
-                      Remarks / Internal Cancellation Notes (Optional)
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={cancellationNotes}
-                      onChange={(e) => setCancellationNotes(e.target.value)}
-                      placeholder="Add any context, communication notes, or confirmation details..."
-                      className="w-full border border-gray-300 rounded-xl p-2.5 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
-                    />
-                  </div>
-                </div>
-
-                {/* Modal Actions */}
-                <div className="p-4 px-6 bg-gray-50 border-t border-gray-200 flex items-center justify-end gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setCancellationModalBooking(null)}
-                    disabled={isSubmittingCancellation}
-                    className="px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 transition-colors"
-                  >
-                    Keep Booking
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleConfirmCancellation}
-                    disabled={isSubmittingCancellation}
-                    className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-all shadow-md flex items-center gap-2 disabled:opacity-50 active:scale-95"
-                  >
-                    {isSubmittingCancellation ? (
-                      <>
-                        <Icon name="ArrowPathIcon" size={14} className="animate-spin" />
-                        <span>Cancelling...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Icon name="XCircleIcon" size={14} />
-                        <span>Yes, Confirm Cancellation</span>
-                      </>
+                  {/* Modal Actions */}
+                  <div className="p-4 px-5 bg-gray-50 border-t border-gray-200 flex items-center justify-end gap-2.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setCancellationModalBooking(null)}
+                      disabled={isSubmittingCancellation}
+                      className="px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-700 bg-white hover:bg-gray-100 border border-gray-300 transition-colors"
+                    >
+                      Keep Booking
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmCancellation(false)}
+                      disabled={isSubmittingCancellation}
+                      className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 disabled:opacity-50 ${
+                        isSuperAdmin
+                          ? 'text-orange-800 bg-orange-50 hover:bg-orange-100 border border-orange-300'
+                          : 'text-white bg-rose-600 hover:bg-rose-700'
+                      }`}
+                    >
+                      <Icon name="ClockIcon" size={14} />
+                      <span>
+                        {isSubmittingCancellation
+                          ? 'Submitting...'
+                          : isSuperAdmin
+                          ? 'Save as Pending Approval'
+                          : 'Submit for Super Admin Approval'}
+                      </span>
+                    </button>
+                    {isSuperAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => handleConfirmCancellation(true)}
+                        disabled={isSubmittingCancellation}
+                        className="px-4 py-2.5 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 transition-all shadow-md flex items-center gap-1.5 disabled:opacity-50 active:scale-95"
+                      >
+                        <Icon name="CheckBadgeIcon" size={15} />
+                        <span>Approve &amp; Close Order</span>
+                      </button>
                     )}
-                  </button>
-                </div>
-              </>
-            )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ─── ADD VENUE HALL CHARGE MODAL (DRAWER OPTIONAL ADD-ON) ─── */}
       {showAddHallModal && selectedBooking && (

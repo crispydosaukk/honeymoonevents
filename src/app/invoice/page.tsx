@@ -95,6 +95,7 @@ function InvoiceContent() {
           securityDeposit: data.securityDeposit,
           securityDepositRefunded: data.securityDepositRefunded,
           securityDepositRefundedAt: data.securityDepositRefundedAt,
+          cancellationDetails: data.cancellationDetails,
           enquiryDate: data.createdAt ? new Date(data.createdAt).toISOString().split('T')[0] : '',
           paymentMethodDeposit: data.paymentMethodDeposit,
           paymentMethodFinal: data.paymentMethodFinal,
@@ -174,6 +175,10 @@ function InvoiceContent() {
         extraCharges: rawBookingData.extraCharges || [],
         discount: rawBookingData.discount,
         venueHallCharge: rawBookingData.venueHallCharge,
+        securityDeposit: rawBookingData.securityDeposit,
+        securityDepositRefunded: rawBookingData.securityDepositRefunded,
+        securityDepositRefundedAt: rawBookingData.securityDepositRefundedAt,
+        cancellationDetails: rawBookingData.cancellationDetails,
         enquiryDate: rawBookingData.createdAt ? new Date(rawBookingData.createdAt).toISOString().split('T')[0] : '',
         paymentMethodDeposit: rawBookingData.paymentMethodDeposit,
         paymentMethodFinal: rawBookingData.paymentMethodFinal,
@@ -560,17 +565,31 @@ function InvoiceContent() {
                     </div>
                   </>
                 )}
+                {calc.isCancelled && (
+                  <>
+                    <div className="flex justify-between text-emerald-700 font-medium">
+                      <span>Cancellation Refund ({booking.cancellationDetails?.refundMethod || 'Processed'}):</span>
+                      <span className="font-semibold">-£{calc.cancellationRefundAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                    <div className="flex justify-between font-bold text-rose-700 pt-1 border-t border-dashed border-neutral-300">
+                      <span>Retained / Forfeited Amount:</span>
+                      <span>£{calc.cancellationForfeitedAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}</span>
+                    </div>
+                  </>
+                )}
               </>
             )}
 
-            <div className={`p-3 rounded-xl flex justify-between font-bold text-sm ${calc.balanceDue <= 0 ? 'bg-emerald-100 text-emerald-900 border border-emerald-300' : 'bg-amber-100 text-amber-950 border border-amber-300'}`}>
-              <span>{isDepositOnly ? 'Balance After Deposit:' : 'Remaining Balance:'}</span>
+            <div className={`p-3 rounded-xl flex justify-between font-bold text-sm ${calc.isCancelled ? 'bg-rose-100 text-rose-900 border border-rose-300' : calc.balanceDue <= 0 ? 'bg-emerald-100 text-emerald-900 border border-emerald-300' : 'bg-amber-100 text-amber-950 border border-amber-300'}`}>
+              <span>{calc.isCancelled ? 'Order Status:' : isDepositOnly ? 'Balance After Deposit:' : 'Remaining Balance:'}</span>
               <span>
-                {calc.balanceDue <= 0
-                  ? (calc.securityDeposit > 0 && calc.isSecurityDepositRefunded
+                {calc.isCancelled
+                  ? 'CANCELLED & CLOSED'
+                  : calc.balanceDue <= 0
+                    ? (calc.securityDeposit > 0 && calc.isSecurityDepositRefunded
                       ? 'PAID IN FULL ✓ • DEPOSIT REFUNDED'
                       : 'PAID IN FULL ✓')
-                  : `£${calc.balanceDue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`}
+                    : `£${calc.balanceDue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`}
               </span>
             </div>
           </div>

@@ -50,6 +50,22 @@ export interface InvoiceBookingData {
   securityDepositRefunded?: boolean;
   securityDepositRefundedAt?: string;
   securityDepositRefundMethod?: string;
+  cancellationDetails?: {
+    cancelledAt?: string;
+    cancelledBy?: string;
+    reason?: string;
+    advancePaid?: number;
+    totalPaid?: number;
+    refundStatus?: string;
+    refundAmount?: number;
+    forfeitedAmount?: number;
+    refundMethod?: string;
+    refundReference?: string;
+    notes?: string;
+    approvalStatus?: string;
+    approvedBy?: string;
+    approvedAt?: string;
+  };
 }
 
 export interface BankDetailsConfig {
@@ -147,10 +163,17 @@ export function getInvoiceCalculations(booking: InvoiceBookingData, isDepositOnl
   const grandTotal = servicesTotal + securityDeposit;
 
   // Deposit logic
+  const isCancelled = booking.status === 'cancelled';
+  const isCancellationPending = booking.status === 'cancellation_pending';
   const deposit = Number(booking.deposit) || 0;
   const isDepositPaid = isDepositOnly
     ? true
-    : !!(booking.depositPaid || !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending'].includes(booking.status || ''));
+    : !!(
+        booking.depositPaid ||
+        !['new_enquiry', 'menu_sent', 'menu_selected', 'deposit_pending', 'cancelled', 'cancellation_pending'].includes(
+          booking.status || ''
+        )
+      );
 
   // Final payment logic
   const isCompleted = booking.status === 'completed';
@@ -170,14 +193,25 @@ export function getInvoiceCalculations(booking: InvoiceBookingData, isDepositOnl
   } else {
     totalPaid = (isDepositPaid ? deposit : 0);
   }
+  if (isCancelled && booking.cancellationDetails?.totalPaid !== undefined) {
+    totalPaid = Number(booking.cancellationDetails.totalPaid) || 0;
+  }
 
   // Security deposit refunded amount
   const securityDepositRefundedAmt = isSecurityDepositRefunded ? securityDeposit : 0;
   const netTotalPaid = Math.max(0, totalPaid - securityDepositRefundedAmt);
+  const cancellationRefundAmt = isCancelled || isCancellationPending
+    ? Number(booking.cancellationDetails?.refundAmount || 0)
+    : 0;
+  const cancellationForfeitedAmt = isCancelled || isCancellationPending
+    ? Number(booking.cancellationDetails?.forfeitedAmount ?? Math.max(0, totalPaid - cancellationRefundAmt))
+    : 0;
 
   // Balance due
   let balanceDue = 0;
-  if (isDepositOnly) {
+  if (isCancelled) {
+    balanceDue = 0;
+  } else if (isDepositOnly) {
     balanceDue = Math.max(0, grandTotal - deposit);
   } else if (isFinalPaid || isCompleted) {
     balanceDue = 0;
@@ -216,6 +250,10 @@ export function getInvoiceCalculations(booking: InvoiceBookingData, isDepositOnl
     isFinalPaid,
     totalPaid,
     balanceDue,
+    isCancelled,
+    isCancellationPending,
+    cancellationRefundAmt,
+    cancellationForfeitedAmt,
     formattedDate,
     formattedEnquiryDate,
   };
@@ -453,10 +491,26 @@ export function generateInvoicePDFDoc(
         `£${calc.servicesTotal.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`,
       ]);
     }
+    if (calc.isCancelled) {
+      summaryRows.push([
+        `Cancellation Refund (${bookingData.cancellationDetails?.refundMethod || 'Processed'}):`,
+        `-£${calc.cancellationRefundAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`,
+      ]);
+      summaryRows.push([
+        'Retained / Forfeited Balance:',
+        `£${calc.cancellationForfeitedAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`,
+      ]);
+    }
   }
 
-  const remainingLabel = isDepositOnly ? 'Balance After Deposit:' : 'Remaining Balance Due:';
-  const remainingValue = calc.balanceDue <= 0
+  const remainingLabel = calc.isCancelled
+    ? 'Order Status:'
+    : isDepositOnly
+    ? 'Balance After Deposit:'
+    : 'Remaining Balance Due:';
+  const remainingValue = calc.isCancelled
+    ? 'CANCELLED & CLOSED'
+    : calc.balanceDue <= 0
     ? (calc.securityDeposit > 0 && calc.isSecurityDepositRefunded ? 'PAID IN FULL ✓ (Deposit Refunded)' : 'PAID IN FULL ✓')
     : `£${calc.balanceDue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`;
   summaryRows.push([remainingLabel, remainingValue]);
@@ -1070,15 +1124,25 @@ export function buildInvoiceHTML(
           <td class="text-right">&pound;${calc.servicesTotal.toLocaleString('en-GB', { minimumFractionDigits: 2 })}</td>
         </tr>
         ` : ''}
+        ${calc.isCancelled ? `
+        <tr style="color: #059669; font-weight:600;">
+          <td>Cancellation Refund (${bookingData.cancellationDetails?.refundMethod || 'Processed'}):</td>
+          <td class="text-right">-&pound;${calc.cancellationRefundAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}</td>
+        </tr>
+        <tr style="color: #BE123C; font-weight:700;">
+          <td>Retained / Forfeited Amount:</td>
+          <td class="text-right">&pound;${calc.cancellationForfeitedAmt.toLocaleString('en-GB', { minimumFractionDigits: 2 })}</td>
+        </tr>
+        ` : ''}
         `
             : ''
         }
-        <tr class="balance-row" style="background:${calc.balanceDue <= 0 ? '#ECFDF5' : '#FFFBEB'}; border-radius:6px;">
-          <td style="color: ${calc.balanceDue <= 0 ? '#059669' : '#92400E'};">
-            ${isDepositOnly ? 'Balance After Deposit:' : 'Remaining Balance Due:'}
+        <tr class="balance-row" style="background:${calc.isCancelled ? '#FFF1F2' : calc.balanceDue <= 0 ? '#ECFDF5' : '#FFFBEB'}; border-radius:6px;">
+          <td style="color: ${calc.isCancelled ? '#BE123C' : calc.balanceDue <= 0 ? '#059669' : '#92400E'};">
+            ${calc.isCancelled ? 'Order Status:' : isDepositOnly ? 'Balance After Deposit:' : 'Remaining Balance Due:'}
           </td>
-          <td class="text-right" style="color: ${calc.balanceDue <= 0 ? '#059669' : '#C8860A'};">
-            ${calc.balanceDue <= 0 ? `<span class="paid-badge">${calc.securityDeposit > 0 && calc.isSecurityDepositRefunded ? 'PAID IN FULL ✓ &bull; DEPOSIT REFUNDED' : 'PAID IN FULL ✓'}</span>` : `&pound;${calc.balanceDue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`}
+          <td class="text-right" style="color: ${calc.isCancelled ? '#BE123C' : calc.balanceDue <= 0 ? '#059669' : '#C8860A'};">
+            ${calc.isCancelled ? '<span class="paid-badge" style="background:#FFE4E6;color:#BE123C;">CANCELLED &amp; CLOSED</span>' : calc.balanceDue <= 0 ? `<span class="paid-badge">${calc.securityDeposit > 0 && calc.isSecurityDepositRefunded ? 'PAID IN FULL ✓ &bull; DEPOSIT REFUNDED' : 'PAID IN FULL ✓'}</span>` : `&pound;${calc.balanceDue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`}
           </td>
         </tr>
       </tbody>

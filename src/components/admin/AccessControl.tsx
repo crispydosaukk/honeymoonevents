@@ -51,6 +51,8 @@ export default function AccessControl({ currentUserRole }: { currentUserRole?: s
           'manage_payments',
           'manage_menus',
           'manage_history',
+          'manage_discounts',
+          'manage_cancellations',
           'manage_settings',
           'manage_access',
           'manage_tracker'
