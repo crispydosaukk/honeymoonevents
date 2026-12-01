@@ -5,6 +5,7 @@ import { collection, onSnapshot, addDoc, updateDoc, deleteDoc, doc, getDocs } fr
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, createUserWithEmailAndPassword } from 'firebase/auth';
 import Icon from '@/components/ui/AppIcon';
+import { logActivity, ActivityActor } from '@/utils/activityLogger';
 
 // Initialize secondary auth for creating users without logging out
 const getSecondaryAuth = () => {
@@ -17,7 +18,13 @@ const getSecondaryAuth = () => {
   return getAuth(app2);
 };
 
-export default function AccessControl({ currentUserRole }: { currentUserRole?: string }) {
+export default function AccessControl({
+  currentUserRole,
+  currentUser,
+}: {
+  currentUserRole?: string;
+  currentUser?: ActivityActor | null;
+}) {
   const [activeTab, setActiveTab] = useState<'users' | 'roles' | 'permissions'>('users');
   
   // Data
@@ -96,16 +103,26 @@ export default function AccessControl({ currentUserRole }: { currentUserRole?: s
       </div>
 
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
-        {activeTab === 'users' && <UsersTab users={users} roles={roles} currentUserRole={currentUserRole} />}
-        {activeTab === 'roles' && <RolesTab roles={roles} permissions={permissions} currentUserRole={currentUserRole} />}
-        {activeTab === 'permissions' && <PermissionsTab permissions={permissions} currentUserRole={currentUserRole} />}
+        {activeTab === 'users' && <UsersTab users={users} roles={roles} currentUserRole={currentUserRole} currentUser={currentUser} />}
+        {activeTab === 'roles' && <RolesTab roles={roles} permissions={permissions} currentUserRole={currentUserRole} currentUser={currentUser} />}
+        {activeTab === 'permissions' && <PermissionsTab permissions={permissions} currentUserRole={currentUserRole} currentUser={currentUser} />}
       </div>
     </div>
   );
 }
 
 // ─── USERS TAB ──────────────────────────────────────────────────────────────
-function UsersTab({ users, roles, currentUserRole }: { users: any[], roles: any[], currentUserRole?: string }) {
+function UsersTab({
+  users,
+  roles,
+  currentUserRole,
+  currentUser,
+}: {
+  users: any[];
+  roles: any[];
+  currentUserRole?: string;
+  currentUser?: ActivityActor | null;
+}) {
   const [openForm, setOpenForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState({ name: '', email: '', password: '', roleId: '' });
@@ -123,12 +140,23 @@ function UsersTab({ users, roles, currentUserRole }: { users: any[], roles: any[
     setLoading(true);
     try {
       if (editingId) {
+        const prevUser = users.find(u => u.id === editingId);
+        const newRoleName = roles.find(r => r.id === form.roleId)?.name || 'None';
+        const prevRoleName = roles.find(r => r.id === prevUser?.roleId)?.name || 'None';
         // Update Firestore document with new name, email, password, role
         await updateDoc(doc(db, 'users', editingId), {
           name: form.name,
           email: form.email,
           roleId: form.roleId,
           password: form.password
+        });
+        await logActivity({
+          actor: currentUser,
+          category: 'access_control',
+          action: 'Updated Admin User',
+          description: `Updated user ${form.name} (${form.email}) — Role: ${newRoleName}`,
+          previousValue: prevUser ? `${prevUser.name} (${prevRoleName})` : undefined,
+          newValue: `${form.name} (${newRoleName})`,
         });
       } else {
         // Create mode
@@ -147,6 +175,14 @@ function UsersTab({ users, roles, currentUserRole }: { users: any[], roles: any[
           roleId: form.roleId,
           createdAt: new Date().toISOString()
         });
+        const newRoleName = roles.find(r => r.id === form.roleId)?.name || 'None';
+        await logActivity({
+          actor: currentUser,
+          category: 'access_control',
+          action: 'Created Admin User',
+          description: `Created new user ${form.name} (${form.email}) with role "${newRoleName}"`,
+          newValue: `${form.name} (${newRoleName})`,
+        });
       }
       setOpenForm(false);
       setEditingId(null);
@@ -160,7 +196,15 @@ function UsersTab({ users, roles, currentUserRole }: { users: any[], roles: any[
 
   const handleDelete = async (id: string) => {
     if (confirm('Are you sure you want to delete this user?')) {
+      const targetUser = users.find(u => u.id === id);
       await deleteDoc(doc(db, 'users', id));
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Deleted Admin User',
+        description: `Deleted user ${targetUser?.name || id} (${targetUser?.email || ''})`,
+        previousValue: targetUser?.email,
+      });
     }
   };
 
@@ -235,7 +279,17 @@ function UsersTab({ users, roles, currentUserRole }: { users: any[], roles: any[
 }
 
 // ─── ROLES TAB ──────────────────────────────────────────────────────────────
-function RolesTab({ roles, permissions, currentUserRole }: { roles: any[], permissions: any[], currentUserRole?: string }) {
+function RolesTab({
+  roles,
+  permissions,
+  currentUserRole,
+  currentUser,
+}: {
+  roles: any[];
+  permissions: any[];
+  currentUserRole?: string;
+  currentUser?: ActivityActor | null;
+}) {
   const [openForm, setOpenForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState({ name: '', permissionIds: [] as string[] });
@@ -253,11 +307,25 @@ function RolesTab({ roles, permissions, currentUserRole }: { roles: any[], permi
         name: form.name,
         permissionIds: form.permissionIds
       });
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Updated Role',
+        description: `Updated role "${form.name}" (${form.permissionIds.length} permissions)`,
+        newValue: `${form.name} (${form.permissionIds.length} perms)`,
+      });
     } else {
       await addDoc(collection(db, 'roles'), {
         name: form.name,
         permissionIds: form.permissionIds,
         createdAt: new Date().toISOString()
+      });
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Created Role',
+        description: `Created role "${form.name}" with ${form.permissionIds.length} permissions`,
+        newValue: form.name,
       });
     }
     setOpenForm(false);
@@ -267,7 +335,15 @@ function RolesTab({ roles, permissions, currentUserRole }: { roles: any[], permi
 
   const handleDelete = async (id: string) => {
     if (confirm('Are you sure you want to delete this role?')) {
+      const targetRole = roles.find(r => r.id === id);
       await deleteDoc(doc(db, 'roles', id));
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Deleted Role',
+        description: `Deleted role "${targetRole?.name || id}"`,
+        previousValue: targetRole?.name,
+      });
     }
   };
 
@@ -350,7 +426,15 @@ function RolesTab({ roles, permissions, currentUserRole }: { roles: any[], permi
 }
 
 // ─── PERMISSIONS TAB ────────────────────────────────────────────────────────
-function PermissionsTab({ permissions, currentUserRole }: { permissions: any[], currentUserRole?: string }) {
+function PermissionsTab({
+  permissions,
+  currentUserRole,
+  currentUser,
+}: {
+  permissions: any[];
+  currentUserRole?: string;
+  currentUser?: ActivityActor | null;
+}) {
   const [openForm, setOpenForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [title, setTitle] = useState('');
@@ -364,11 +448,27 @@ function PermissionsTab({ permissions, currentUserRole }: { permissions: any[], 
   const handleSave = async () => {
     if (!title) return;
     if (editingId) {
+      const prevPerm = permissions.find(p => p.id === editingId);
       await updateDoc(doc(db, 'permissions', editingId), { title });
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Updated Permission',
+        description: `Renamed permission "${prevPerm?.title || editingId}" to "${title}"`,
+        previousValue: prevPerm?.title,
+        newValue: title,
+      });
     } else {
       await addDoc(collection(db, 'permissions'), {
         title,
         createdAt: new Date().toISOString()
+      });
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Created Permission',
+        description: `Created permission "${title}"`,
+        newValue: title,
       });
     }
     setOpenForm(false);
@@ -378,7 +478,15 @@ function PermissionsTab({ permissions, currentUserRole }: { permissions: any[], 
 
   const handleDelete = async (id: string) => {
     if (confirm('Are you sure you want to delete this permission?')) {
+      const targetPerm = permissions.find(p => p.id === id);
       await deleteDoc(doc(db, 'permissions', id));
+      await logActivity({
+        actor: currentUser,
+        category: 'access_control',
+        action: 'Deleted Permission',
+        description: `Deleted permission "${targetPerm?.title || id}"`,
+        previousValue: targetPerm?.title,
+      });
     }
   };
 

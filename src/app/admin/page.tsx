@@ -21,6 +21,13 @@ import {
   InvoiceBookingData,
 } from '@/utils/invoicePDF';
 import { getKidsPriceFromList } from '@/utils/kidsPricing';
+import {
+  logActivity,
+  logActivityDebounced,
+  ActivityLogEntry,
+  LogCategory,
+  LOG_CATEGORY_META,
+} from '@/utils/activityLogger';
 
 // ─── TYPES ───────────────────────────────────────────────────────────────────
 
@@ -331,7 +338,7 @@ function buildWhatsAppLink(phone: string, message: string) {
   return `https://wa.me/${cleaned}?text=${encodeURIComponent(message)}`;
 }
 
-type AdminTab = 'overview' | 'enquiries' | 'bookings' | 'manual_booking' | 'calendar' | 'customers' | 'payments' | 'menus' | 'history' | 'settings' | 'access' | 'discount_approvals' | 'cancellation_approvals' | 'tracker';
+type AdminTab = 'overview' | 'enquiries' | 'bookings' | 'manual_booking' | 'calendar' | 'customers' | 'payments' | 'menus' | 'history' | 'settings' | 'access' | 'discount_approvals' | 'cancellation_approvals' | 'tracker' | 'logs';
 
 // ─── COMPONENT ────────────────────────────────────────────────────────────────
 
@@ -432,6 +439,18 @@ export default function AdminPage() {
   const [discountTab, setDiscountTab] = useState<'pending' | 'history'>('pending');
   const [cancellationApprovalTab, setCancellationApprovalTab] = useState<'pending' | 'history'>('pending');
   const [historyFilterStatus, setHistoryFilterStatus] = useState<'all' | 'completed' | 'cancelled'>('all');
+
+  // Super Admin Activity Logs States
+  const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
+  const [systemRoles, setSystemRoles] = useState<string[]>([]);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [logSearch, setLogSearch] = useState<string>('');
+  const [logRoleFilter, setLogRoleFilter] = useState<string>('all');
+  const [logCategoryFilter, setLogCategoryFilter] = useState<string>('all');
+  const [logDateFilter, setLogDateFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
+  const [logPage, setLogPage] = useState<number>(1);
+  const [logPageSize, setLogPageSize] = useState<number>(25);
+  const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [trackingBookingId, setTrackingBookingId] = useState<string>('');
   const [trackerSearch, setTrackerSearch] = useState<string>('');
   const [depositPaymentMethod, setDepositPaymentMethod] = useState<string>('');
@@ -532,15 +551,13 @@ export default function AdminPage() {
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const savedTab = localStorage.getItem('adminActiveTab') as AdminTab | null;
-      if (savedTab) setActiveTab(savedTab);
+      if (savedTab && savedTab !== 'logs') setActiveTab(savedTab);
     }
   }, []);
 
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('adminActiveTab', activeTab);
-    }
-  }, [activeTab]);
+    setLogPage(1);
+  }, [logSearch, logRoleFilter, logCategoryFilter, logDateFilter]);
 
   useEffect(() => {
     const q = query(collection(db, 'booking_requests'), orderBy('createdAt', 'desc'));
@@ -560,7 +577,7 @@ export default function AdminPage() {
           kids4to10: data.kids4to10 ?? 0,
           kidsUnder4: data.kidsUnder4 ?? 0,
           status: data.status || 'new_enquiry',
-          notes: data.message || '',
+          notes: data.notes ?? data.message ?? '',
           baseAmount: data.baseAmount || 0,
           deposit: data.deposit || 0,
           depositPaid: data.depositPaid || false,
@@ -623,6 +640,75 @@ export default function AdminPage() {
   const [currentUser, setCurrentUser] = useState<{ name: string; email: string; role: string } | null>(null);
 
   useEffect(() => {
+    if (activeTab === 'logs' && currentUser && currentUser.role !== 'Super Admin') {
+      setActiveTab('overview');
+    }
+  }, [activeTab, currentUser]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      if (activeTab !== 'logs' || currentUser?.role === 'Super Admin') {
+        localStorage.setItem('adminActiveTab', activeTab);
+      }
+    }
+  }, [activeTab, currentUser]);
+
+  useEffect(() => {
+    if (!loggedIn || currentUser?.role !== 'Super Admin') {
+      setActivityLogs([]);
+      setSystemRoles([]);
+      setLogsError(null);
+      return;
+    }
+    const unsubRoles = onSnapshot(
+      collection(db, 'roles'),
+      (snap) => {
+        const names = snap.docs
+          .map((d) => String(d.data()?.name || '').trim())
+          .filter(Boolean);
+        setSystemRoles(names);
+      },
+      (err) => {
+        console.error('Error listening to roles:', err);
+      }
+    );
+    const qLogs = query(collection(db, 'activity_logs'), orderBy('timestamp', 'desc'));
+    const unsubLogs = onSnapshot(
+      qLogs,
+      (snap) => {
+        const list: ActivityLogEntry[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            timestamp: data.timestamp || '',
+            actorName: data.actorName || 'System',
+            actorEmail: data.actorEmail || 'N/A',
+            actorRole: data.actorRole || 'Staff',
+            category: (data.category || 'booking_update') as LogCategory,
+            action: data.action || 'Action',
+            description: data.description || '',
+            bookingId: data.bookingId,
+            customerName: data.customerName,
+            previousValue: data.previousValue,
+            newValue: data.newValue,
+            metadata: data.metadata,
+          };
+        });
+        setActivityLogs(list);
+        setLogsError(null);
+      },
+      (err) => {
+        console.error('Error listening to activity_logs:', err);
+        setLogsError(err?.message || 'Permission error reading activity_logs');
+      }
+    );
+    return () => {
+      unsubRoles();
+      unsubLogs();
+    };
+  }, [loggedIn, currentUser?.role]);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
         try {
@@ -662,7 +748,7 @@ export default function AdminPage() {
           }
         } catch (e) {
           console.error("Error fetching permissions:", e);
-          setCurrentUser({ name: 'Admin', email: user.email || '', role: 'Super Admin' });
+          setCurrentUser({ name: 'User', email: user.email || '', role: 'Staff' });
           setUserPermissions([]);
         }
         setLoggedIn(true);
@@ -922,6 +1008,16 @@ export default function AdminPage() {
         KIDS_PRICING: editableKidsPricing,
         DRY_HIRE_PRICES: editableDryHirePrices,
       }, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'menu_settings',
+        action: 'Updated Menus & Package Rates',
+        description: `Saved updated menus, banquet packages, venue hire & dry hire security deposit rates to database`,
+        metadata: {
+          packagesCount: editableBanquetPackages.length,
+          dryHireCount: editableDryHirePrices.length,
+        },
+      });
       setCustomAlert({ message: 'Menus successfully updated on the website!', type: 'success' });
     } catch (error) {
       console.error(error);
@@ -1185,6 +1281,19 @@ Once you have completed the transfer, please send us a screenshot of the payment
           await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
         }
       }
+      if (currentBooking) {
+        const isClosing = status === 'completed';
+        await logActivity({
+          actor: currentUser,
+          category: isClosing ? 'order_close' : 'status_change',
+          action: isClosing ? 'Closed Order & Completed Booking' : 'Changed Booking Status',
+          description: `${isClosing ? 'Closed order' : 'Changed status'} for ${currentBooking.name} (${currentBooking.eventType}) from "${STATUS_LABELS[currentBooking.status]}" to "${STATUS_LABELS[status]}"`,
+          bookingId: id,
+          customerName: currentBooking.name,
+          previousValue: STATUS_LABELS[currentBooking.status],
+          newValue: STATUS_LABELS[status],
+        });
+      }
     } catch (error) {
       console.error('Error updating status in database:', error);
     }
@@ -1235,6 +1344,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
           Object.entries(bookingData).filter(([_, v]) => v !== undefined)
         );
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'payment',
+          action: 'Confirmed Deposit Payment',
+          description: `Confirmed deposit £${(currentBooking.deposit || 0).toLocaleString()} (${method}) for ${currentBooking.name}`,
+          bookingId: id,
+          customerName: currentBooking.name,
+          previousValue: STATUS_LABELS[currentBooking.status],
+          newValue: `Deposit Confirmed (${method})`,
+        });
       }
     } catch (error) {
       console.error('Error confirming deposit paid in database:', error);
@@ -1301,6 +1420,14 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
 
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'payment',
+          action: 'Uploaded Deposit Payment Proof',
+          description: `Uploaded deposit payment screenshot for ${currentBooking.name}`,
+          bookingId: id,
+          customerName: currentBooking.name,
+        });
       }
       setCustomAlert({ message: 'Payment proof uploaded successfully!', type: 'success' });
     } catch (error: any) {
@@ -1370,6 +1497,14 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
 
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'payment',
+          action: 'Uploaded Final Payment Proof',
+          description: `Uploaded final payment screenshot for ${currentBooking.name}`,
+          bookingId: id,
+          customerName: currentBooking.name,
+        });
       }
       setCustomAlert({ message: 'Final payment proof uploaded successfully!', type: 'success' });
     } catch (error: any) {
@@ -1439,6 +1574,14 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
 
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'payment',
+          action: 'Uploaded Extra Payment Proof',
+          description: `Uploaded extra charges payment screenshot for ${currentBooking.name}`,
+          bookingId: id,
+          customerName: currentBooking.name,
+        });
       }
       setCustomAlert({ message: 'Extra payment proof uploaded successfully!', type: 'success' });
     } catch (error: any) {
@@ -1483,6 +1626,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
       }
+      await logActivity({
+        actor: currentUser,
+        category: 'order_close',
+        action: 'Confirmed Final Payment & Closed Order',
+        description: `Confirmed final payment via ${method} for ${currentBooking?.name || id} and closed order${currentBooking?.securityDeposit ? ` (Security deposit £${currentBooking.securityDeposit.toLocaleString()} marked Refunded)` : ''}`,
+        bookingId: id,
+        customerName: currentBooking?.name,
+        previousValue: currentBooking ? STATUS_LABELS[currentBooking.status] : undefined,
+        newValue: 'Completed & Closed',
+      });
       setCustomAlert({
         message: `Final payment via ${method} confirmed successfully! Order #${id} is now closed and security deposit refunded.`,
         type: 'success'
@@ -1502,6 +1655,8 @@ Once you have completed the transfer, please send us a screenshot of the payment
 
   const confirmDeleteBooking = async () => {
     if (!bookingToDelete) return;
+    const deletedRef = { ...bookingToDelete };
+    const existingTarget = bookings.find(b => b.id === bookingToDelete.id);
     try {
       await deleteDoc(doc(db, 'booking_requests', bookingToDelete.id));
       await deleteDoc(doc(db, 'bookings', bookingToDelete.id));
@@ -1509,6 +1664,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
       if (selectedBooking?.id === bookingToDelete.id) {
         setSelectedBooking(null);
       }
+      await logActivity({
+        actor: currentUser,
+        category: 'booking_delete',
+        action: 'Deleted Booking Record',
+        description: `Permanently deleted booking for ${deletedRef.name}${existingTarget ? ` (${existingTarget.eventType} on ${existingTarget.date})` : ''}`,
+        bookingId: deletedRef.id,
+        customerName: deletedRef.name,
+        previousValue: existingTarget ? STATUS_LABELS[existingTarget.status] : undefined,
+      });
       setCustomAlert({ message: 'Booking deleted successfully', type: 'success' });
     } catch (error) {
       console.error('Error deleting booking:', error);
@@ -1541,6 +1705,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries(bookingData).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'pricing',
+        action: 'Added Extra Charge',
+        description: `Added extra charge "${charge.label}" (+£${charge.amount.toLocaleString()}) to ${currentBooking.name}`,
+        bookingId: id,
+        customerName: currentBooking.name,
+        newValue: `${charge.label}: £${charge.amount.toLocaleString()}`,
+      });
     } catch (error) {
       console.error('Error adding extra charge to database:', error);
     }
@@ -1574,6 +1747,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
           Object.entries(bookingData).filter(([_, v]) => v !== undefined)
         );
         await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'discount',
+          action: 'Applied Discount (Direct)',
+          description: `Applied ${discount.type === 'percentage' ? `${discount.value}%` : `£${discount.value}`} discount to ${currentBooking.name} — Reason: "${discount.reason}"`,
+          bookingId: id,
+          customerName: currentBooking.name,
+          newValue: discount.type === 'percentage' ? `${discount.value}%` : `£${discount.value}`,
+        });
       } catch (error) {
         console.error('Error applying discount:', error);
       }
@@ -1605,6 +1787,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries(bookingData).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'discount',
+        action: 'Requested Discount Approval',
+        description: `Requested ${discountReq.type === 'percentage' ? `${discountReq.value}%` : `£${discountReq.value}`} discount for ${currentBooking.name} — Reason: "${discountReq.reason}"`,
+        bookingId: id,
+        customerName: currentBooking.name,
+        newValue: `${discountReq.type === 'percentage' ? `${discountReq.value}%` : `£${discountReq.value}`} (Pending)`,
+      });
     } catch (error) {
       console.error('Error requesting discount:', error);
     }
@@ -1637,6 +1828,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         const cleanBookingData = { ...b, discount, discountRequest: reqUpdated, updatedAt: new Date().toISOString() };
         const finalData = Object.fromEntries(Object.entries(cleanBookingData).filter(([_, v]) => v !== undefined));
         await setDoc(doc(db, 'bookings', bookingId), finalData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'discount',
+          action: 'Approved Discount Request',
+          description: `Approved ${discount.type === 'percentage' ? `${discount.value}%` : `£${discount.value}`} discount for ${b.name} ("${discount.reason}")`,
+          bookingId,
+          customerName: b.name,
+          previousValue: 'Pending Approval',
+          newValue: `Approved (${discount.type === 'percentage' ? `${discount.value}%` : `£${discount.value}`})`,
+        });
       } catch (e) {
         console.error(e);
       }
@@ -1652,6 +1853,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         const cleanBookingData = { ...b, discountRequest: reqUpdated, updatedAt: new Date().toISOString() };
         const finalData = Object.fromEntries(Object.entries(cleanBookingData).filter(([_, v]) => v !== undefined));
         await setDoc(doc(db, 'bookings', bookingId), finalData, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'discount',
+          action: 'Rejected Discount Request',
+          description: `Rejected ${b.discountRequest.type === 'percentage' ? `${b.discountRequest.value}%` : `£${b.discountRequest.value}`} discount request for ${b.name}`,
+          bookingId,
+          customerName: b.name,
+          previousValue: 'Pending Approval',
+          newValue: 'Rejected',
+        });
       } catch (e) {
         console.error(e);
       }
@@ -1691,6 +1902,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries(bookingData).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', id), cleanBookingData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'discount',
+        action: 'Removed Discount',
+        description: `Removed discount from ${currentBooking.name}`,
+        bookingId: id,
+        customerName: currentBooking.name,
+        previousValue: currentBooking.discount ? `${currentBooking.discount.type === 'percentage' ? `${currentBooking.discount.value}%` : `£${currentBooking.discount.value}`}` : undefined,
+        newValue: 'None',
+      });
     } catch (error) {
       console.error('Error removing discount:', error);
     }
@@ -1699,6 +1920,7 @@ Once you have completed the transfer, please send us a screenshot of the payment
   const removeExtraCharge = async (bookingId: string, idx: number) => {
     const currentBooking = bookings.find(b => b.id === bookingId);
     if (!currentBooking) return;
+    const removedCharge = (currentBooking.extraCharges || [])[idx];
     const newExtraCharges = (currentBooking.extraCharges || []).filter((_, i) => i !== idx);
 
     setBookings(prev => prev.map(b => b.id === bookingId ? { ...b, extraCharges: newExtraCharges } : b));
@@ -1715,6 +1937,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries(bookingData).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', bookingId), cleanBookingData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'pricing',
+        action: 'Removed Extra Charge',
+        description: `Removed extra charge "${removedCharge?.label || 'Item'}" (£${removedCharge?.amount || 0}) from ${currentBooking.name}`,
+        bookingId,
+        customerName: currentBooking.name,
+        previousValue: removedCharge ? `${removedCharge.label}: £${removedCharge.amount}` : undefined,
+      });
     } catch (error) {
       console.error('Error removing extra charge from database:', error);
     }
@@ -1747,6 +1978,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries({ ...updatedBooking, updatedAt: new Date().toISOString() }).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', booking.id), cleanData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'pricing',
+        action: 'Removed Venue Hall Fee',
+        description: `Removed venue hall hire fee from ${booking.name}`,
+        bookingId: booking.id,
+        customerName: booking.name,
+        previousValue: booking.venueHallCharge ? `${booking.venueHallCharge.label}: £${booking.venueHallCharge.amount}` : 'Applied',
+        newValue: '£0 (Removed)',
+      });
       setCustomAlert({ message: 'Venue hall charge removed (£0)', type: 'success' });
     } catch (err) {
       console.error('Error removing hall charge:', err);
@@ -1780,6 +2021,15 @@ Once you have completed the transfer, please send us a screenshot of the payment
         Object.entries({ ...updatedBooking, updatedAt: new Date().toISOString() }).filter(([_, v]) => v !== undefined)
       );
       await setDoc(doc(db, 'bookings', booking.id), cleanData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'pricing',
+        action: 'Added Venue Hall Fee',
+        description: `Applied venue hall fee "${charge.label}" (£${charge.amount.toLocaleString()}) to ${booking.name}${charge.reason ? ` — ${charge.reason}` : ''}`,
+        bookingId: booking.id,
+        customerName: booking.name,
+        newValue: `${charge.label}: £${charge.amount.toLocaleString()}`,
+      });
       setShowAddHallModal(false);
       setCustomAlert({ message: `Venue hall charge added: £${charge.amount}`, type: 'success' });
     } catch (err) {
@@ -1956,6 +2206,27 @@ Once you have completed the transfer, please send us a screenshot of the payment
         setSelectedBooking((prev) => (prev ? { ...prev, ...firestoreUpdates } : null));
       }
 
+      await logActivity({
+        actor: currentUser,
+        category: shouldCloseImmediately ? 'order_close' : 'cancellation',
+        action: shouldCloseImmediately
+          ? 'Cancelled & Closed Order (Super Admin)'
+          : 'Submitted Cancellation & Refund Request',
+        description: `${shouldCloseImmediately ? 'Cancelled & closed' : 'Submitted cancellation request for'} ${cancellationModalBooking.name} — Refund Status: ${getRefundStatusBadgeInfo(cleanPayload.refundStatus).label}, Refund: £${resolvedRefundAmt.toLocaleString()}, Retained: £${forfeitedAmount.toLocaleString()}, Reason: "${cleanPayload.reason}", Notes: "${cleanPayload.notes}"`,
+        bookingId,
+        customerName: cancellationModalBooking.name,
+        previousValue: STATUS_LABELS[previousStatus],
+        newValue: STATUS_LABELS[newStatus],
+        metadata: {
+          refundStatus: cleanPayload.refundStatus,
+          refundAmount: resolvedRefundAmt,
+          forfeitedAmount,
+          refundMethod: cleanPayload.refundMethod,
+          reason: cleanPayload.reason,
+          notes: cleanPayload.notes,
+        },
+      });
+
       setCancellationModalBooking(null);
       setCustomAlert({
         message: shouldCloseImmediately
@@ -2043,6 +2314,17 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
         await setDoc(doc(db, 'booking_requests', bookingId), updatePayload, { merge: true });
         await setDoc(doc(db, 'bookings', bookingId), cleanFullApproved, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'order_close',
+          action: 'Approved Cancellation & Closed Order',
+          description: `Super Admin approved cancellation for ${target.name} (Refund: £${(cleanDetails.refundAmount || 0).toLocaleString()} via ${cleanDetails.refundMethod || 'N/A'}, Retained: £${(cleanDetails.forfeitedAmount || 0).toLocaleString()})${cleanDetails.approvalNotes ? ` — Admin Note: "${cleanDetails.approvalNotes}"` : ''}`,
+          bookingId,
+          customerName: target.name,
+          previousValue: STATUS_LABELS[target.status],
+          newValue: 'Cancelled & Closed',
+          metadata: cleanDetails,
+        });
         setCustomAlert({
           message: `Cancellation approved by ${approverName}. Order #${bookingId.slice(0, 8)} is now closed.`,
           type: 'success',
@@ -2091,6 +2373,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
         );
         await setDoc(doc(db, 'booking_requests', bookingId), updatePayload, { merge: true });
         await setDoc(doc(db, 'bookings', bookingId), cleanFullApproved, { merge: true });
+        await logActivity({
+          actor: currentUser,
+          category: 'cancellation',
+          action: 'Rejected Cancellation Request',
+          description: `Super Admin rejected cancellation for ${target.name} and restored status to "${STATUS_LABELS[restoredStatus]}"${cleanDetails.approvalNotes ? ` — Note: "${cleanDetails.approvalNotes}"` : ''}`,
+          bookingId,
+          customerName: target.name,
+          previousValue: STATUS_LABELS[target.status],
+          newValue: STATUS_LABELS[restoredStatus],
+        });
         setCustomAlert({
           message: `Cancellation rejected. Order restored to ${STATUS_LABELS[restoredStatus]}.`,
           type: 'success',
@@ -2142,6 +2434,16 @@ Once you have completed the transfer, please send us a screenshot of the payment
           cancellationDetails: undefined,
         } : null);
       }
+      await logActivity({
+        actor: currentUser,
+        category: 'cancellation',
+        action: 'Restored Cancelled Booking',
+        description: `Restored booking for ${target?.name || bookingId} back to "${STATUS_LABELS[restoredStatus]}"`,
+        bookingId,
+        customerName: target?.name,
+        previousValue: target ? STATUS_LABELS[target.status] : 'Cancelled',
+        newValue: STATUS_LABELS[restoredStatus],
+      });
       setCustomAlert({ message: 'Booking restored successfully.', type: 'success' });
     } catch (err) {
       console.error('Error restoring booking:', err);
@@ -2536,6 +2838,13 @@ Warm regards,
     if (!blockDateInput) return;
     try {
       await setDoc(doc(db, 'blocked_dates', blockDateInput), { date: blockDateInput });
+      await logActivity({
+        actor: currentUser,
+        category: 'system_settings',
+        action: 'Blocked Calendar Date',
+        description: `Blocked date ${blockDateInput} on booking calendar`,
+        newValue: blockDateInput,
+      });
       setBlockDateInput('');
     } catch (error) {
       console.error('Error blocking date:', error);
@@ -2545,16 +2854,32 @@ Warm regards,
   const handleUnblockDate = async (dateStr: string) => {
     try {
       await deleteDoc(doc(db, 'blocked_dates', dateStr));
+      await logActivity({
+        actor: currentUser,
+        category: 'system_settings',
+        action: 'Unblocked Calendar Date',
+        description: `Unblocked date ${dateStr} on booking calendar`,
+        previousValue: dateStr,
+      });
     } catch (error) {
       console.error('Error unblocking date:', error);
     }
   };
 
   const updateBankDetail = async (field: string, value: string) => {
+    const prevVal = (bankDetails as any)[field];
     const updated = { ...bankDetails, [field]: value };
     setBankDetails(updated);
     try {
       await setDoc(doc(db, 'site_data', 'bank_details'), updated, { merge: true });
+      logActivityDebounced(`bank_${field}`, {
+        actor: currentUser,
+        category: 'system_settings',
+        action: 'Updated Bank Details',
+        description: `Updated bank detail "${field}"`,
+        previousValue: prevVal,
+        newValue: value,
+      });
     } catch (error) {
       console.error('Error saving bank details:', error);
     }
@@ -2566,6 +2891,13 @@ Warm regards,
     setIsSavingVenueDetails(true);
     try {
       await setDoc(doc(db, 'site_data', 'venue_details'), venueDetails, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'system_settings',
+        action: 'Updated Venue Details',
+        description: `Saved updated venue details (${venueDetails.venueName})`,
+        metadata: venueDetails,
+      });
       setCustomAlert({ message: 'Venue details successfully updated on the website!', type: 'success' });
     } catch (error) {
       console.error('Error saving venue details:', error);
@@ -2581,6 +2913,13 @@ Warm regards,
     setIsSavingPricingDetails(true);
     try {
       await setDoc(doc(db, 'site_data', 'pricing_details'), pricingDetails, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'system_settings',
+        action: 'Updated Default Pricing & Deposit Settings',
+        description: `Updated default booking settings (Minimum Deposit: £${pricingDetails.depositPercentage}, Min Guests: ${pricingDetails.minimumGuests})`,
+        metadata: pricingDetails,
+      });
       setCustomAlert({ message: 'Pricing & Deposits successfully updated!', type: 'success' });
     } catch (error) {
       console.error('Error saving pricing details:', error);
@@ -2789,6 +3128,16 @@ Warm regards,
     try {
       await setDoc(doc(db, 'booking_requests', booking.id), updateData, { merge: true });
       await setDoc(doc(db, 'bookings', booking.id), updateData, { merge: true });
+      await logActivity({
+        actor: currentUser,
+        category: 'payment',
+        action: newState ? 'Marked Security Deposit Refunded' : 'Marked Security Deposit Pending',
+        description: `${newState ? 'Marked security deposit as Refunded ✓' : 'Marked security deposit as Pending'} (£${(booking.securityDeposit || 0).toLocaleString()}) for ${booking.name}`,
+        bookingId: booking.id,
+        customerName: booking.name,
+        previousValue: booking.securityDepositRefunded ? 'Refunded' : 'Pending',
+        newValue: newState ? 'Refunded ✓' : 'Pending',
+      });
       setCustomAlert({
         message: newState ? 'Security deposit marked as Refunded ✓' : 'Security deposit marked as Pending / Refundable',
         type: 'success',
@@ -3028,7 +3377,7 @@ Warm regards,
         b.cancellationDetails.approvalStatus !== 'pending')
   );
   
-  const navItems: { id: AdminTab; label: string; icon: string; badge?: number; requiredPerm?: string }[] = [
+  const navItems: { id: AdminTab; label: string; icon: string; badge?: number; requiredPerm?: string; superAdminOnly?: boolean }[] = [
     { id: 'overview', label: 'Overview', icon: 'Squares2X2Icon' },
     { id: 'enquiries', label: 'Enquiries', icon: 'InboxIcon', badge: stats.newEnquiries, requiredPerm: 'manage_enquiries' },
     { id: 'bookings', label: 'Bookings', icon: 'CalendarDaysIcon', badge: activeBookings.length || undefined, requiredPerm: 'manage_bookings' },
@@ -3043,9 +3392,13 @@ Warm regards,
     { id: 'settings', label: 'Settings', icon: 'Cog6ToothIcon', requiredPerm: 'manage_settings' },
     { id: 'access', label: 'Access Control', icon: 'ShieldCheckIcon', requiredPerm: 'manage_access' },
     { id: 'tracker', label: 'Booking Tracker', icon: 'MapIcon', requiredPerm: 'manage_tracker' },
+    { id: 'logs', label: 'Logs', icon: 'ClipboardDocumentCheckIcon', superAdminOnly: true },
   ];
 
   const visibleNavItems = navItems.filter(item => {
+    if (item.superAdminOnly) {
+      return currentUser?.role === 'Super Admin';
+    }
     if (userPermissions === 'all' || currentUser?.role === 'Super Admin') return true;
     if (!item.requiredPerm) return true; // always show overview if they log in
     return userPermissions.includes(item.requiredPerm);
@@ -3192,6 +3545,7 @@ Warm regards,
                 {activeTab === 'discount_approvals' && 'Review discount requests'}
                 {activeTab === 'cancellation_approvals' && 'Review cancellation & refund approvals'}
                 {activeTab === 'tracker' && 'Track booking progress step-by-step'}
+                {activeTab === 'logs' && 'Super Admin audit trail — all actions across every role'}
               </p>
             </div>
           </div>
@@ -3926,6 +4280,7 @@ Warm regards,
               onGenerateInvoice={(b, isDepositOnly) => {
                 downloadInvoicePDF(b as Booking, isDepositOnly);
               }}
+              currentUser={currentUser}
             />
           )}
 
@@ -5234,7 +5589,7 @@ Warm regards,
           {activeTab === 'settings' && (
             <div className="space-y-6 max-w-5xl">
               {/* Extra Charges, Fees & Taxes */}
-              <ExtraChargesSettings onChargesUpdated={setConfiguredExtraCharges} />
+              <ExtraChargesSettings onChargesUpdated={setConfiguredExtraCharges} currentUser={currentUser} />
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               {/* Left Column */}
@@ -5834,8 +6189,522 @@ Warm regards,
             );
           })()}
           {activeTab === 'access' && (
-            <AccessControl currentUserRole={currentUser?.role} />
+            <AccessControl currentUserRole={currentUser?.role} currentUser={currentUser} />
           )}
+
+          {/* ─── SUPER ADMIN ACTIVITY LOGS ─── */}
+          {activeTab === 'logs' && (() => {
+            if (currentUser?.role !== 'Super Admin') {
+              return (
+                <div className="bg-white rounded-2xl border border-rose-200 p-10 text-center max-w-lg mx-auto mt-10 shadow-sm">
+                  <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-3">
+                    <Icon name="LockClosedIcon" size={24} />
+                  </div>
+                  <h3 className="text-base font-bold text-gray-900">Super Admin Access Only</h3>
+                  <p className="text-xs text-gray-500 mt-1 mb-4">
+                    Only Super Admin accounts can view system audit &amp; activity logs.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('overview')}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-white"
+                    style={{ background: 'linear-gradient(135deg, #C8860A, #F0A830)' }}
+                  >
+                    Back to Overview
+                  </button>
+                </div>
+              );
+            }
+
+            const now = new Date();
+            const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+            const ms7d = now.getTime() - 7 * 24 * 60 * 60 * 1000;
+            const ms30d = now.getTime() - 30 * 24 * 60 * 60 * 1000;
+
+            const uniqueRoles = Array.from(
+              new Set([
+                'Super Admin',
+                ...systemRoles,
+                'Customer (Website)',
+                ...activityLogs.map((l) => l.actorRole).filter(Boolean),
+              ])
+            );
+
+            const filteredLogs = activityLogs.filter((log) => {
+              if (logRoleFilter !== 'all' && log.actorRole !== logRoleFilter) return false;
+              if (logCategoryFilter !== 'all' && log.category !== logCategoryFilter) return false;
+              if (logDateFilter !== 'all' && log.timestamp) {
+                const ts = new Date(log.timestamp).getTime();
+                if (!isNaN(ts)) {
+                  if (logDateFilter === 'today' && ts < startOfToday) return false;
+                  if (logDateFilter === '7d' && ts < ms7d) return false;
+                  if (logDateFilter === '30d' && ts < ms30d) return false;
+                }
+              }
+              if (logSearch.trim()) {
+                const q = logSearch.trim().toLowerCase();
+                const hit =
+                  (log.actorName || '').toLowerCase().includes(q) ||
+                  (log.actorEmail || '').toLowerCase().includes(q) ||
+                  (log.actorRole || '').toLowerCase().includes(q) ||
+                  (log.action || '').toLowerCase().includes(q) ||
+                  (log.description || '').toLowerCase().includes(q) ||
+                  (log.customerName || '').toLowerCase().includes(q) ||
+                  (log.bookingId || '').toLowerCase().includes(q);
+                if (!hit) return false;
+              }
+              return true;
+            });
+
+            const todayCount = activityLogs.filter((l) => {
+              const ts = new Date(l.timestamp).getTime();
+              return !isNaN(ts) && ts >= startOfToday;
+            }).length;
+            const bookingsAndCloseCount = activityLogs.filter((l) =>
+              ['booking_create', 'booking_update', 'status_change', 'order_close'].includes(l.category)
+            ).length;
+            const financialAuditCount = activityLogs.filter((l) =>
+              ['pricing', 'discount', 'payment', 'cancellation'].includes(l.category)
+            ).length;
+
+            const totalLogPages = Math.max(1, Math.ceil(filteredLogs.length / logPageSize));
+            const currentLogPage = Math.min(Math.max(1, logPage), totalLogPages);
+            const startLogIdx = (currentLogPage - 1) * logPageSize;
+            const endLogIdx = Math.min(startLogIdx + logPageSize, filteredLogs.length);
+            const paginatedLogs = filteredLogs.slice(startLogIdx, endLogIdx);
+
+            const handleExportLogsCSV = () => {
+              const headers = [
+                'Timestamp',
+                'Actor Name',
+                'Actor Email',
+                'Role',
+                'Category',
+                'Action',
+                'Customer',
+                'Booking ID',
+                'Previous Value',
+                'New Value',
+                'Description',
+              ];
+              const escapeCsv = (val: any) =>
+                `"${String(val ?? '').replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+              const rows = filteredLogs.map((l) => [
+                l.timestamp ? new Date(l.timestamp).toLocaleString('en-GB') : '',
+                l.actorName,
+                l.actorEmail,
+                l.actorRole,
+                LOG_CATEGORY_META[l.category]?.label || l.category,
+                l.action,
+                l.customerName || '',
+                l.bookingId || '',
+                l.previousValue || '',
+                l.newValue || '',
+                l.description,
+              ]);
+              const csv = [headers.map(escapeCsv).join(','), ...rows.map((r) => r.map(escapeCsv).join(','))].join('\n');
+              const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `honeymoon-activity-logs-${new Date().toISOString().split('T')[0]}.csv`;
+              a.click();
+              URL.revokeObjectURL(url);
+            };
+
+            return (
+              <div className="space-y-5">
+                {logsError && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-800 font-medium">
+                    Unable to load activity logs: {logsError}. Please ensure Firestore rules allow authenticated reads/writes on <code>activity_logs</code>.
+                  </div>
+                )}
+                {/* Summary KPI Strip */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  {[
+                    {
+                      label: 'Total Recorded Actions',
+                      value: activityLogs.length,
+                      sub: 'Live Firestore audit log',
+                      icon: 'ClipboardDocumentCheckIcon',
+                      bg: 'bg-amber-50',
+                      color: 'text-amber-700',
+                    },
+                    {
+                      label: 'Actions Today',
+                      value: todayCount,
+                      sub: 'Since midnight',
+                      icon: 'ClockIcon',
+                      bg: 'bg-blue-50',
+                      color: 'text-blue-600',
+                    },
+                    {
+                      label: 'Bookings & Order Closings',
+                      value: bookingsAndCloseCount,
+                      sub: 'Create, amend, status & close',
+                      icon: 'CalendarDaysIcon',
+                      bg: 'bg-emerald-50',
+                      color: 'text-emerald-600',
+                    },
+                    {
+                      label: 'Pricing, Payments & Cancels',
+                      value: financialAuditCount,
+                      sub: 'Rates, discounts, refunds & notes',
+                      icon: 'BanknotesIcon',
+                      bg: 'bg-purple-50',
+                      color: 'text-purple-600',
+                    },
+                  ].map((card) => (
+                    <div key={card.label} className="bg-white rounded-xl border border-gray-200 p-4 shadow-2xs">
+                      <div className="flex items-center justify-between mb-2">
+                        <div className={`${card.bg} w-9 h-9 rounded-xl flex items-center justify-center`}>
+                          <Icon name={card.icon} size={18} className={card.color} />
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          Live
+                        </span>
+                      </div>
+                      <div className="text-2xl font-bold text-gray-900">{card.value}</div>
+                      <div className="text-xs font-semibold text-gray-600 mt-0.5">{card.label}</div>
+                      <div className="text-[11px] text-gray-400">{card.sub}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Filter Toolbar */}
+                <div className="bg-white rounded-xl border border-gray-200 p-4 space-y-3 shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Icon name="ShieldCheckIcon" size={18} className="text-[#C8860A]" />
+                      <div>
+                        <h3 className="font-bold text-gray-900 text-sm">System Activity Audit Logs</h3>
+                        <p className="text-[11px] text-gray-400">
+                          Super Admin exclusive view tracking every update across all users &amp; roles
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {(logSearch || logRoleFilter !== 'all' || logCategoryFilter !== 'all' || logDateFilter !== 'all') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogSearch('');
+                            setLogRoleFilter('all');
+                            setLogCategoryFilter('all');
+                            setLogDateFilter('all');
+                          }}
+                          className="text-xs font-semibold text-rose-600 hover:text-rose-800 bg-rose-50 border border-rose-200 px-3 py-1.5 rounded-lg transition-colors"
+                        >
+                          Reset Filters
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleExportLogsCSV}
+                        disabled={filteredLogs.length === 0}
+                        className="flex items-center gap-1.5 text-xs font-bold text-white px-3.5 py-2 rounded-lg shadow-xs disabled:opacity-50 transition-all hover:brightness-105"
+                        style={{ background: 'linear-gradient(135deg, #C8860A, #F0A830)' }}
+                      >
+                        <Icon name="ArrowDownTrayIcon" size={14} />
+                        <span>Export CSV ({filteredLogs.length})</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    {/* Search */}
+                    <div className="relative">
+                      <Icon name="MagnifyingGlassIcon" size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                      <input
+                        type="text"
+                        value={logSearch}
+                        onChange={(e) => setLogSearch(e.target.value)}
+                        placeholder="Search user, customer, #ID, note, change..."
+                        className="w-full pl-9 pr-3 py-2 border border-gray-200 rounded-lg text-xs text-gray-900 bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    {/* Role Filter */}
+                    <select
+                      value={logRoleFilter}
+                      onChange={(e) => setLogRoleFilter(e.target.value)}
+                      className="border border-gray-200 rounded-lg px-3 py-2 text-xs font-semibold text-gray-700 bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    >
+                      <option value="all">All Roles ({activityLogs.length})</option>
+                      {uniqueRoles.map((role) => (
+                        <option key={role} value={role}>
+                          {role} ({activityLogs.filter((l) => l.actorRole === role).length})
+                        </option>
+                      ))}
+                    </select>
+
+                    {/* Category Filter */}
+                    <select
+                      value={logCategoryFilter}
+                      onChange={(e) => setLogCategoryFilter(e.target.value)}
+                      className="border border-gray-200 rounded-lg px-3 py-2 text-xs font-semibold text-gray-700 bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    >
+                      <option value="all">All Action Categories</option>
+                      {(Object.keys(LOG_CATEGORY_META) as LogCategory[]).map((catKey) => (
+                        <option key={catKey} value={catKey}>
+                          {LOG_CATEGORY_META[catKey].label} ({activityLogs.filter((l) => l.category === catKey).length})
+                        </option>
+                      ))}
+                    </select>
+
+                    {/* Date Filter */}
+                    <select
+                      value={logDateFilter}
+                      onChange={(e) => setLogDateFilter(e.target.value as 'all' | 'today' | '7d' | '30d')}
+                      className="border border-gray-200 rounded-lg px-3 py-2 text-xs font-semibold text-gray-700 bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    >
+                      <option value="all">All Time</option>
+                      <option value="today">Today</option>
+                      <option value="7d">Last 7 Days</option>
+                      <option value="30d">Last 30 Days</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Logs Table */}
+                <div className="bg-white rounded-xl border border-gray-200 overflow-hidden shadow-2xs">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm min-w-[980px]">
+                      <thead className="bg-gray-50 border-b border-gray-200">
+                        <tr>
+                          <th className="text-left px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wide">Timestamp</th>
+                          <th className="text-left px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wide">Actor &amp; Role</th>
+                          <th className="text-left px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wide">Category</th>
+                          <th className="text-left px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wide">Action &amp; Details</th>
+                          <th className="text-left px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wide">Booking / Record</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {paginatedLogs.map((log) => {
+                          const catMeta = LOG_CATEGORY_META[log.category] || {
+                            label: log.category,
+                            badgeClass: 'bg-gray-100 text-gray-700 border border-gray-200',
+                            dotClass: 'bg-gray-500',
+                          };
+                          const tsDate = log.timestamp ? new Date(log.timestamp) : null;
+                          const matchedBooking = log.bookingId
+                            ? bookings.find((b) => b.id === log.bookingId)
+                            : undefined;
+                          const isExpanded = expandedLogId === log.id;
+
+                          return (
+                            <tr key={log.id} className="hover:bg-gray-50/80 transition-colors align-top">
+                              <td className="px-4 py-3.5 whitespace-nowrap">
+                                <div className="text-xs font-semibold text-gray-800">
+                                  {tsDate && !isNaN(tsDate.getTime())
+                                    ? tsDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+                                    : 'N/A'}
+                                </div>
+                                <div className="text-[11px] text-gray-400 font-mono">
+                                  {tsDate && !isNaN(tsDate.getTime())
+                                    ? tsDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                                    : ''}
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3.5">
+                                <div className="font-semibold text-gray-900 text-xs">{log.actorName}</div>
+                                <div className="text-[11px] text-gray-400 truncate max-w-[180px]" title={log.actorEmail}>
+                                  {log.actorEmail}
+                                </div>
+                                <span
+                                  className={`inline-flex items-center mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                    log.actorRole === 'Super Admin'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                      : log.actorRole === 'Customer (Website)'
+                                      ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                      : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                  }`}
+                                >
+                                  {log.actorRole}
+                                </span>
+                              </td>
+
+                              <td className="px-4 py-3.5 whitespace-nowrap">
+                                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold ${catMeta.badgeClass}`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full ${catMeta.dotClass}`} />
+                                  {catMeta.label}
+                                </span>
+                              </td>
+
+                              <td className="px-4 py-3.5 max-w-[440px]">
+                                <div className="font-bold text-gray-900 text-xs">{log.action}</div>
+                                <p className="text-xs text-gray-600 mt-0.5 leading-relaxed break-words">
+                                  {log.description}
+                                </p>
+                                {(log.previousValue || log.newValue) && (
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[11px]">
+                                    {log.previousValue && (
+                                      <span className="px-2 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200 line-through">
+                                        {log.previousValue}
+                                      </span>
+                                    )}
+                                    {log.previousValue && log.newValue && (
+                                      <span className="text-gray-400 font-bold">→</span>
+                                    )}
+                                    {log.newValue && (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                                        {log.newValue}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {log.metadata && Object.keys(log.metadata).length > 0 && (
+                                  <div className="mt-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedLogId(isExpanded ? null : log.id)}
+                                      className="text-[10px] font-bold text-[#C8860A] hover:underline"
+                                    >
+                                      {isExpanded ? 'Hide Technical Details ▲' : 'View Details ▼'}
+                                    </button>
+                                    {isExpanded && (
+                                      <pre className="mt-1 p-2 rounded-lg bg-gray-900 text-gray-100 text-[10px] overflow-x-auto max-w-full">
+                                        {JSON.stringify(log.metadata, null, 2)}
+                                      </pre>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-4 py-3.5 whitespace-nowrap">
+                                {log.customerName && (
+                                  <div className="text-xs font-semibold text-gray-800">{log.customerName}</div>
+                                )}
+                                {log.bookingId ? (
+                                  matchedBooking ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedBooking(matchedBooking)}
+                                      className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-mono font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2 py-0.5 rounded transition-colors"
+                                      title="Open booking details drawer"
+                                    >
+                                      <span>#{log.bookingId.slice(0, 10)}</span>
+                                      <Icon name="ChevronRightIcon" size={11} />
+                                    </button>
+                                  ) : (
+                                    <span className="mt-0.5 inline-block text-[11px] font-mono text-gray-400 bg-gray-100 px-2 py-0.5 rounded">
+                                      #{log.bookingId.slice(0, 10)} (deleted)
+                                    </span>
+                                  )
+                                ) : (
+                                  !log.customerName && <span className="text-xs text-gray-400">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+
+                    {filteredLogs.length === 0 && (
+                      <div className="text-center py-14 text-gray-400 text-sm">
+                        <Icon name="ClipboardDocumentCheckIcon" size={36} className="mx-auto mb-2 text-gray-300" />
+                        {activityLogs.length === 0
+                          ? 'No activity logs recorded yet. Actions across the admin panel will appear here in real time.'
+                          : 'No activity logs match your current filters.'}
+                      </div>
+                    )}
+
+                    {filteredLogs.length > 0 && (
+                      <div className="px-4 py-3 bg-gray-50/90 border-t border-gray-200 flex flex-wrap items-center justify-between gap-3 text-xs text-gray-600">
+                        <div className="flex items-center gap-3">
+                          <span>
+                            Showing <span className="font-semibold text-gray-900">{startLogIdx + 1}</span> to{' '}
+                            <span className="font-semibold text-gray-900">{endLogIdx}</span> of{' '}
+                            <span className="font-semibold text-gray-900">{filteredLogs.length}</span> logs
+                          </span>
+                          <div className="flex items-center gap-1.5 border-l border-gray-300 pl-3">
+                            <span className="text-gray-500">Rows per page:</span>
+                            <select
+                              value={logPageSize}
+                              onChange={(e) => {
+                                setLogPageSize(Number(e.target.value));
+                                setLogPage(1);
+                              }}
+                              className="bg-white border border-gray-300 rounded-lg px-2 py-1 text-xs font-semibold text-gray-800 focus:outline-none focus:ring-1 focus:ring-amber-500"
+                            >
+                              <option value={25}>25</option>
+                              <option value={50}>50</option>
+                              <option value={100}>100</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {totalLogPages > 1 && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setLogPage(1)}
+                              disabled={currentLogPage === 1}
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                            >
+                              « First
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLogPage((p) => Math.max(1, p - 1))}
+                              disabled={currentLogPage === 1}
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                            >
+                              ‹ Prev
+                            </button>
+                            {getPaginationRange(currentLogPage, totalLogPages).map((p, idx) =>
+                              p === '...' ? (
+                                <span key={`ellipsis-log-${idx}`} className="px-2 py-1 text-gray-400">
+                                  ...
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  key={p}
+                                  onClick={() => setLogPage(Number(p))}
+                                  className={`min-w-[28px] h-7 px-2 rounded-lg font-semibold text-xs transition-all ${
+                                    currentLogPage === p
+                                      ? 'text-white shadow-sm'
+                                      : 'bg-white border border-gray-200 hover:bg-gray-50 text-gray-700'
+                                  }`}
+                                  style={
+                                    currentLogPage === p
+                                      ? { background: 'linear-gradient(135deg, #C8860A, #F0A830)' }
+                                      : {}
+                                  }
+                                >
+                                  {p}
+                                </button>
+                              )
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setLogPage((p) => Math.min(totalLogPages, p + 1))}
+                              disabled={currentLogPage === totalLogPages}
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                            >
+                              Next ›
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setLogPage(totalLogPages)}
+                              disabled={currentLogPage === totalLogPages}
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                            >
+                              Last »
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* ─── BOOKING TRACKER ─── */}
           {activeTab === 'tracker' && (
@@ -6863,11 +7732,22 @@ Warm regards,
                         onBlur={async (e) => {
                           const val = e.target.value.trim();
                           if (!val || val === selectedBooking.name) return;
+                          const prevName = selectedBooking.name;
                           const updated = { ...selectedBooking, name: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, name: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { name: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { name: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Customer Name',
+                            description: `Updated customer name from "${prevName}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: val,
+                            previousValue: prevName,
+                            newValue: val,
+                          });
                         }}
                         className="w-full border border-amber-300 rounded px-2 py-1 text-xs font-semibold bg-white text-gray-900 focus:outline-none"
                         placeholder="Full Name"
@@ -6882,11 +7762,22 @@ Warm regards,
                         onBlur={async (e) => {
                           const val = e.target.value.trim();
                           if (!val || val === selectedBooking.email) return;
+                          const prevEmail = selectedBooking.email;
                           const updated = { ...selectedBooking, email: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, email: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { email: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { email: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Customer Email',
+                            description: `Updated email for ${selectedBooking.name} from "${prevEmail}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevEmail,
+                            newValue: val,
+                          });
                         }}
                         className="w-full border border-amber-300 rounded px-2 py-1 text-xs bg-white text-gray-700 focus:outline-none"
                         placeholder="Email Address"
@@ -6901,11 +7792,22 @@ Warm regards,
                         onBlur={async (e) => {
                           const val = e.target.value.trim();
                           if (!val || val === selectedBooking.phone) return;
+                          const prevPhone = selectedBooking.phone;
                           const updated = { ...selectedBooking, phone: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, phone: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { phone: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { phone: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Customer Phone',
+                            description: `Updated phone number for ${selectedBooking.name} from "${prevPhone}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevPhone,
+                            newValue: val,
+                          });
                         }}
                         className="w-full border border-amber-300 rounded px-2 py-1 text-xs bg-white text-gray-700 focus:outline-none"
                         placeholder="Phone Number"
@@ -6955,11 +7857,22 @@ Warm regards,
                         const val = e.target.value;
                         if (!val) return;
                         try {
+                          const prevEventType = selectedBooking.eventType;
                           const updated = { ...selectedBooking, eventType: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, eventType: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { eventType: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { eventType: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Event Type',
+                            description: `Changed event type for ${selectedBooking.name} from "${prevEventType}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevEventType,
+                            newValue: val,
+                          });
                           setIsEditingEventType(false);
                         } catch (error) {
                           console.error(error);
@@ -7009,11 +7922,22 @@ Warm regards,
                         const val = e.target.value;
                         if (!val) return;
                         try {
+                          const prevPkg = selectedBooking.selectedMenu || selectedBooking.package;
                           const updated = { ...selectedBooking, selectedMenu: val, package: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, selectedMenu: val, package: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { selectedMenu: val, package: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { selectedMenu: val, package: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Package',
+                            description: `Changed package for ${selectedBooking.name} from "${prevPkg}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevPkg,
+                            newValue: val,
+                          });
                           setIsEditingPackage(false);
                         } catch (error) {
                           console.error(error);
@@ -7065,12 +7989,23 @@ Warm regards,
                         const newDate = e.target.value;
                         if (!newDate) return;
                         try {
+                          const prevDate = selectedBooking.date;
                           const updatedBooking = { ...selectedBooking, date: newDate };
                           setSelectedBooking(updatedBooking);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, date: newDate } : b));
 
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { date: newDate }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { date: newDate }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Event Date',
+                            description: `Rescheduled event date for ${selectedBooking.name} from "${prevDate}" to "${newDate}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevDate,
+                            newValue: newDate,
+                          });
                           setIsEditingBookingDate(false);
                         } catch (error) {
                           console.error('Error updating booking date:', error);
@@ -7112,11 +8047,22 @@ Warm regards,
                         const val = e.target.value;
                         if (!val) return;
                         try {
+                          const prevTime = selectedBooking.time;
                           const updated = { ...selectedBooking, time: val };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, time: val, timeOfDay: val } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { timeOfDay: val }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { timeOfDay: val, time: val }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Event Time / Shift',
+                            description: `Updated time/shift for ${selectedBooking.name} from "${prevTime}" to "${val}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevTime,
+                            newValue: val,
+                          });
                           setIsEditingTime(false);
                         } catch (error) {
                           console.error(error);
@@ -7177,12 +8123,23 @@ Warm regards,
                             }
                           }
 
+                          const prevGuests = selectedBooking.guests;
                           const updated = { ...selectedBooking, guests: val, baseAmount, deposit };
                           setSelectedBooking(updated);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, guests: val, baseAmount, deposit } : b));
 
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { guests: val, baseAmount, deposit }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { guests: val, baseAmount, deposit }, { merge: true });
+                          logActivityDebounced(`guests_${selectedBooking.id}`, {
+                            actor: currentUser,
+                            category: 'pricing',
+                            action: 'Updated Guest Count & Base Total',
+                            description: `Updated guest count for ${selectedBooking.name} from ${prevGuests} to ${val} (Base: £${baseAmount.toLocaleString()})`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: `${prevGuests} guests`,
+                            newValue: `${val} guests (£${baseAmount.toLocaleString()})`,
+                          });
                           setIsEditingGuests(false);
                         } catch (error) {
                           console.error(error);
@@ -7232,12 +8189,23 @@ Warm regards,
                         const newDate = e.target.value;
                         if (!newDate) return;
                         try {
+                          const prevDue = selectedBooking.dueDate;
                           const updatedBooking = { ...selectedBooking, dueDate: newDate };
                           setSelectedBooking(updatedBooking);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, dueDate: newDate } : b));
 
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { dueDate: newDate }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { dueDate: newDate }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Updated Payment Due Date',
+                            description: `Changed payment due date for ${selectedBooking.name} from "${prevDue || 'Not Set'}" to "${newDate}"`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevDue || 'Not Set',
+                            newValue: newDate,
+                          });
                           setIsEditingDueDate(false);
                         } catch (error) {
                           console.error('Error updating due date:', error);
@@ -7334,6 +8302,16 @@ Warm regards,
                               ...updates,
                               updatedAt: new Date().toISOString()
                             }, { merge: true });
+                            await logActivity({
+                              actor: currentUser,
+                              category: 'pricing',
+                              action: 'Changed Booking Package & Base Price',
+                              description: `Updated package for ${selectedBooking.name} to "${selectedPkgName}" (Base: £${baseAmount.toLocaleString()}, Deposit: £${deposit.toLocaleString()})`,
+                              bookingId: selectedBooking.id,
+                              customerName: selectedBooking.name,
+                              previousValue: selectedBooking.selectedMenu || selectedBooking.package,
+                              newValue: `${selectedPkgName} (£${baseAmount.toLocaleString()})`,
+                            });
                           } catch (err) {
                             console.error('Error saving package selection:', err);
                           }
@@ -7396,6 +8374,15 @@ Warm regards,
                                       extraCharges: newExtraCharges,
                                       updatedAt: new Date().toISOString()
                                     }, { merge: true });
+                                    await logActivity({
+                                      actor: currentUser,
+                                      category: 'pricing',
+                                      action: checked ? 'Enabled Preset Extra' : 'Removed Preset Extra',
+                                      description: `${checked ? 'Added' : 'Removed'} extra "${extra.name}" (£${extra.price}) for ${selectedBooking.name}`,
+                                      bookingId: selectedBooking.id,
+                                      customerName: selectedBooking.name,
+                                      newValue: `${checked ? '+' : '-'} ${extra.name} (£${extra.price})`,
+                                    });
                                   } catch (err) {
                                     console.error('Error saving extra charges:', err);
                                   }
@@ -7442,6 +8429,15 @@ Warm regards,
                               const updates = { guests, adults, baseAmount, deposit };
                               await setDoc(doc(db, 'booking_requests', selectedBooking.id), updates, { merge: true });
                               await setDoc(doc(db, 'bookings', selectedBooking.id), updates, { merge: true });
+                              logActivityDebounced(`adults_pricing_${selectedBooking.id}`, {
+                                actor: currentUser,
+                                category: 'pricing',
+                                action: 'Updated Adults & Base Price',
+                                description: `Updated adults to ${adults} (Total Guests: ${guests}, Base: £${baseAmount.toLocaleString()}) for ${selectedBooking.name}`,
+                                bookingId: selectedBooking.id,
+                                customerName: selectedBooking.name,
+                                newValue: `${adults} adults (£${baseAmount.toLocaleString()})`,
+                              });
                             }}
                             className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 bg-white"
                           />
@@ -7475,6 +8471,15 @@ Warm regards,
                               const updates = { guests, adults, kids4to10, baseAmount, deposit };
                               await setDoc(doc(db, 'booking_requests', selectedBooking.id), updates, { merge: true });
                               await setDoc(doc(db, 'bookings', selectedBooking.id), updates, { merge: true });
+                              logActivityDebounced(`kids4_pricing_${selectedBooking.id}`, {
+                                actor: currentUser,
+                                category: 'pricing',
+                                action: 'Updated Kids (4-10) & Base Price',
+                                description: `Updated kids (4-10 yrs) to ${kids4to10} (Total Guests: ${guests}, Base: £${baseAmount.toLocaleString()}) for ${selectedBooking.name}`,
+                                bookingId: selectedBooking.id,
+                                customerName: selectedBooking.name,
+                                newValue: `${kids4to10} kids (£${baseAmount.toLocaleString()})`,
+                              });
                             }}
                             className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 bg-white"
                           />
@@ -7508,6 +8513,15 @@ Warm regards,
                               const updates = { guests, adults, kidsUnder4, baseAmount, deposit };
                               await setDoc(doc(db, 'booking_requests', selectedBooking.id), updates, { merge: true });
                               await setDoc(doc(db, 'bookings', selectedBooking.id), updates, { merge: true });
+                              logActivityDebounced(`kids0_pricing_${selectedBooking.id}`, {
+                                actor: currentUser,
+                                category: 'booking_update',
+                                action: 'Updated Infants (0-4) Count',
+                                description: `Updated kids (0-4 yrs) to ${kidsUnder4} (Total Guests: ${guests}) for ${selectedBooking.name}`,
+                                bookingId: selectedBooking.id,
+                                customerName: selectedBooking.name,
+                                newValue: `${kidsUnder4} infants`,
+                              });
                             }}
                             className="w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-amber-500 bg-white"
                           />
@@ -7541,6 +8555,15 @@ Warm regards,
                               try {
                                 await setDoc(doc(db, 'booking_requests', selectedBooking.id), { baseAmount, deposit }, { merge: true });
                                 await setDoc(doc(db, 'bookings', selectedBooking.id), { baseAmount, deposit, updatedAt: new Date().toISOString() }, { merge: true });
+                                logActivityDebounced(`base_price_${selectedBooking.id}`, {
+                                  actor: currentUser,
+                                  category: 'pricing',
+                                  action: 'Updated Base Price',
+                                  description: `Updated base price for ${selectedBooking.name} to £${baseAmount.toLocaleString()}`,
+                                  bookingId: selectedBooking.id,
+                                  customerName: selectedBooking.name,
+                                  newValue: `£${baseAmount.toLocaleString()}`,
+                                });
                               } catch (err) {
                                 console.error('Error saving base amount:', err);
                               }
@@ -7569,6 +8592,15 @@ Warm regards,
                               try {
                                 await setDoc(doc(db, 'booking_requests', selectedBooking.id), { deposit }, { merge: true });
                                 await setDoc(doc(db, 'bookings', selectedBooking.id), { deposit, updatedAt: new Date().toISOString() }, { merge: true });
+                                logActivityDebounced(`deposit_req_${selectedBooking.id}`, {
+                                  actor: currentUser,
+                                  category: 'pricing',
+                                  action: 'Updated Deposit Required',
+                                  description: `Updated required deposit for ${selectedBooking.name} to £${deposit.toLocaleString()}`,
+                                  bookingId: selectedBooking.id,
+                                  customerName: selectedBooking.name,
+                                  newValue: `£${deposit.toLocaleString()}`,
+                                });
                               } catch (err) {
                                 console.error('Error saving deposit amount:', err);
                               }
@@ -7827,11 +8859,22 @@ Warm regards,
                         onChange={async (e) => {
                           const newDate = e.target.value;
                           if (!newDate) return;
+                          const prevDue = selectedBooking.dueDate;
                           const updatedBooking = { ...selectedBooking, dueDate: newDate };
                           setSelectedBooking(updatedBooking);
                           setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, dueDate: newDate } : b));
                           await setDoc(doc(db, 'booking_requests', selectedBooking.id), { dueDate: newDate }, { merge: true });
                           await setDoc(doc(db, 'bookings', selectedBooking.id), { dueDate: newDate }, { merge: true });
+                          await logActivity({
+                            actor: currentUser,
+                            category: 'booking_update',
+                            action: 'Set Final Payment Due Date',
+                            description: `Set final payment due date for ${selectedBooking.name} to ${newDate}`,
+                            bookingId: selectedBooking.id,
+                            customerName: selectedBooking.name,
+                            previousValue: prevDue || 'Not Set',
+                            newValue: newDate,
+                          });
                         }}
                         className="w-full border-2 border-red-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-red-400 font-bold text-gray-800"
                       />
@@ -7848,11 +8891,22 @@ Warm regards,
                           onChange={async (e) => {
                             const newDate = e.target.value;
                             if (!newDate) return;
+                            const prevDue = selectedBooking.dueDate;
                             const updatedBooking = { ...selectedBooking, dueDate: newDate };
                             setSelectedBooking(updatedBooking);
                             setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, dueDate: newDate } : b));
                             await setDoc(doc(db, 'booking_requests', selectedBooking.id), { dueDate: newDate }, { merge: true });
                             await setDoc(doc(db, 'bookings', selectedBooking.id), { dueDate: newDate }, { merge: true });
+                            await logActivity({
+                              actor: currentUser,
+                              category: 'booking_update',
+                              action: 'Updated Final Payment Due Date',
+                              description: `Updated final payment due date for ${selectedBooking.name} from "${prevDue || 'Not Set'}" to "${newDate}"`,
+                              bookingId: selectedBooking.id,
+                              customerName: selectedBooking.name,
+                              previousValue: prevDue || 'Not Set',
+                              newValue: newDate,
+                            });
                             setIsEditingDueDate(false);
                           }}
                           className="mt-2 w-full border border-amber-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-bold text-amber-900"
@@ -8417,6 +9471,16 @@ Warm regards,
                                   try {
                                     await setDoc(doc(db, 'booking_requests', selectedBooking.id), updateData, { merge: true });
                                     await setDoc(doc(db, 'bookings', selectedBooking.id), updateData, { merge: true });
+                                    await logActivity({
+                                      actor: currentUser,
+                                      category: 'pricing',
+                                      action: 'Updated Security Deposit Amount',
+                                      description: `Changed security deposit for ${selectedBooking.name} from £${(selectedBooking.securityDeposit ?? 0).toLocaleString()} to £${newSec.toLocaleString()}`,
+                                      bookingId: selectedBooking.id,
+                                      customerName: selectedBooking.name,
+                                      previousValue: `£${(selectedBooking.securityDeposit ?? 0).toLocaleString()}`,
+                                      newValue: `£${newSec.toLocaleString()}`,
+                                    });
                                     setCustomAlert({ message: `Security deposit updated to £${newSec.toLocaleString()}`, type: 'success' });
                                   } catch (err) {
                                     console.error('Error updating security deposit:', err);
@@ -8540,6 +9604,16 @@ Warm regards,
                                       try {
                                         await setDoc(doc(db, 'booking_requests', selectedBooking.id), updateData, { merge: true });
                                         await setDoc(doc(db, 'bookings', selectedBooking.id), updateData, { merge: true });
+                                        await logActivity({
+                                          actor: currentUser,
+                                          category: 'pricing',
+                                          action: 'Updated Deposit Amount',
+                                          description: `Changed deposit for ${selectedBooking.name} from £${(selectedBooking.deposit ?? 0).toLocaleString()} to £${newDep.toLocaleString()}`,
+                                          bookingId: selectedBooking.id,
+                                          customerName: selectedBooking.name,
+                                          previousValue: `£${(selectedBooking.deposit ?? 0).toLocaleString()}`,
+                                          newValue: `£${newDep.toLocaleString()}`,
+                                        });
                                         setCustomAlert({ message: `Deposit updated to £${newDep.toLocaleString()}`, type: 'success' });
                                       } catch (err) {
                                         console.error('Error updating deposit:', err);
@@ -8663,11 +9737,23 @@ Warm regards,
                     rows={3}
                     onBlur={async (e) => {
                       const val = e.target.value.trim();
+                      const prevNotes = selectedBooking.notes || '';
+                      if (val === prevNotes) return;
                       const updated = { ...selectedBooking, notes: val };
                       setSelectedBooking(updated);
                       setBookings(prev => prev.map(b => b.id === selectedBooking.id ? { ...b, notes: val } : b));
-                      await setDoc(doc(db, 'booking_requests', selectedBooking.id), { notes: val }, { merge: true });
-                      await setDoc(doc(db, 'bookings', selectedBooking.id), { notes: val }, { merge: true });
+                      await setDoc(doc(db, 'booking_requests', selectedBooking.id), { notes: val, message: val, updatedAt: new Date().toISOString() }, { merge: true });
+                      await setDoc(doc(db, 'bookings', selectedBooking.id), { notes: val, message: val, updatedAt: new Date().toISOString() }, { merge: true });
+                      await logActivity({
+                        actor: currentUser,
+                        category: 'notes',
+                        action: 'Updated Special Requests & Notes',
+                        description: `Updated notes for ${selectedBooking.name}: "${val || '(cleared)'}"`,
+                        bookingId: selectedBooking.id,
+                        customerName: selectedBooking.name,
+                        previousValue: prevNotes || '(empty)',
+                        newValue: val || '(cleared)',
+                      });
                     }}
                     className="w-full border border-amber-300 rounded-lg p-2.5 text-xs text-gray-800 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 shadow-inner"
                     placeholder="Enter special requests, notes, dietary requirements..."

@@ -16,6 +16,7 @@ import {
 import { ConfiguredExtraCharge } from './ExtraChargesSettings';
 import { generateChefMenuPDF, openChefWhatsApp } from '@/utils/chefMenuPDF';
 import { getKidsPriceFromList } from '@/utils/kidsPricing';
+import { logActivity, ActivityActor } from '@/utils/activityLogger';
 import {
   COUNTRY_CODES,
   parsePhoneNumber,
@@ -78,6 +79,7 @@ export interface ManualBookingFormProps {
   onBookingCreated?: (bookingId: string) => void;
   onNavigateTab?: (tab: string, date?: string) => void;
   onGenerateInvoice?: (booking: any, isDepositOnly?: boolean) => void;
+  currentUser?: ActivityActor | null;
 }
 
 function formatWhatsAppPhone(phone: string): string {
@@ -110,6 +112,7 @@ export default function ManualBookingForm({
   onBookingCreated,
   onNavigateTab,
   onGenerateInvoice,
+  currentUser,
 }: ManualBookingFormProps) {
   // ── Step State (1: Customer, 2: Menu, 3: Pricing & Payment, 4: Confirmed) ──
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(1);
@@ -813,7 +816,7 @@ export default function ManualBookingForm({
         const today = new Date();
         const finalDue = evDate < today ? today : evDate;
         setPaymentDueDate(finalDue.toISOString().split('T')[0]);
-      } catch (e) {}
+      } catch (e) { }
     }
   };
 
@@ -1301,6 +1304,27 @@ export default function ManualBookingForm({
 
       setCreatedBooking(cleanRecord);
       setCurrentStep(4);
+
+      await logActivity({
+        actor: currentUser,
+        category: isEditing ? 'booking_update' : 'booking_create',
+        action: isEditing ? 'Amended Booking (Manual Wizard)' : 'Created Manual Booking',
+        description: `${isEditing ? 'Amended' : 'Created'} booking for ${cleanRecord.name} (${cleanRecord.eventType} on ${cleanRecord.date}, ${cleanRecord.guests} guests, Package: ${cleanRecord.package}, Grand Total: £${Number(grandTotal).toLocaleString()}, Security Deposit: £${Number(cleanRecord.securityDeposit || 0).toLocaleString()}, Paid: £${Number(cleanRecord.deposit || 0).toLocaleString()}, Status: ${cleanRecord.status})`,
+        bookingId: bookingRefId,
+        customerName: cleanRecord.name,
+        previousValue: isEditing ? `Grand Total / Status before edit` : undefined,
+        newValue: `£${Number(grandTotal).toLocaleString()} (${cleanRecord.status})`,
+        metadata: {
+          grandTotal,
+          baseAmount: cleanRecord.baseAmount,
+          deposit: cleanRecord.deposit,
+          securityDeposit: cleanRecord.securityDeposit,
+          discount: cleanRecord.discount || null,
+          notes: cleanRecord.notes || '',
+          customPriceReasons: cleanRecord.customPriceReasons || [],
+        },
+      });
+
       if (isEditing && onBookingUpdated) {
         onBookingUpdated(cleanRecord);
       } else if (onBookingCreated) {
@@ -1450,23 +1474,21 @@ export default function ManualBookingForm({
                     setCurrentStep(3);
                   }
                 }}
-                className={`text-left p-3 rounded-xl border transition-all ${
-                  isCurrent
-                    ? 'border-amber-400 bg-amber-50/60 shadow-sm ring-1 ring-amber-300'
-                    : isCompleted
+                className={`text-left p-3 rounded-xl border transition-all ${isCurrent
+                  ? 'border-amber-400 bg-amber-50/60 shadow-sm ring-1 ring-amber-300'
+                  : isCompleted
                     ? 'border-emerald-200 bg-emerald-50/30 text-gray-700 hover:border-emerald-300'
                     : 'border-gray-200 bg-gray-50/60 text-gray-600 hover:border-gray-300'
-                }`}
+                  }`}
               >
                 <div className="flex items-center gap-2">
                   <span
-                    className={`w-5 h-5 rounded-full text-[11px] font-bold flex items-center justify-center ${
-                      isCurrent
-                        ? 'bg-[#C8860A] text-white'
-                        : isCompleted
+                    className={`w-5 h-5 rounded-full text-[11px] font-bold flex items-center justify-center ${isCurrent
+                      ? 'bg-[#C8860A] text-white'
+                      : isCompleted
                         ? 'bg-emerald-500 text-white'
                         : 'bg-gray-200 text-gray-600'
-                    }`}
+                      }`}
                   >
                     {isCompleted ? '✓' : s.step}
                   </span>
@@ -1505,9 +1527,8 @@ export default function ManualBookingForm({
                 placeholder="e.g. Sarah Jenkins"
                 value={customerDetails.name}
                 onChange={(e) => setCustomerDetails({ ...customerDetails, name: e.target.value })}
-                className={`w-full border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${
-                  step1Errors.name ? 'border-red-300 ring-1 ring-red-300' : 'border-gray-200'
-                }`}
+                className={`w-full border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${step1Errors.name ? 'border-red-300 ring-1 ring-red-300' : 'border-gray-200'
+                  }`}
               />
               {step1Errors.name && <p className="text-xs text-red-500 mt-1">{step1Errors.name}</p>}
             </div>
@@ -1559,9 +1580,8 @@ export default function ManualBookingForm({
                   placeholder={customerDetails.dialCode === '+44' ? 'e.g. 0782043589 or 07700 900101' : 'e.g. phone number'}
                   value={customerDetails.phone}
                   onChange={(e) => handlePhoneChange(e.target.value)}
-                  className={`flex-1 min-w-0 border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${
-                    phoneError || step1Errors.phone ? 'border-red-300 ring-1 ring-red-300' : 'border-gray-200'
-                  }`}
+                  className={`flex-1 min-w-0 border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${phoneError || step1Errors.phone ? 'border-red-300 ring-1 ring-red-300' : 'border-gray-200'
+                    }`}
                 />
               </div>
               {(phoneError || step1Errors.phone) && (
@@ -1625,9 +1645,8 @@ export default function ManualBookingForm({
                 required
                 value={customerDetails.date}
                 onChange={(e) => setCustomerDetails({ ...customerDetails, date: e.target.value })}
-                className={`w-full border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${
-                  isDateBlocked ? 'border-red-400 bg-red-50 text-red-700' : 'border-gray-200'
-                }`}
+                className={`w-full border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 ${isDateBlocked ? 'border-red-400 bg-red-50 text-red-700' : 'border-gray-200'
+                  }`}
               />
               {isDateBlocked && (
                 <p className="text-xs text-red-600 font-semibold mt-1 flex items-center gap-1">
@@ -1712,11 +1731,10 @@ export default function ManualBookingForm({
                         setPackagePriceOverrideReason('');
                       }
                     }}
-                    className={`p-3 rounded-xl border cursor-pointer transition-all flex flex-col justify-between ${
-                      isSelected
-                        ? 'border-amber-500 bg-amber-50/70 ring-2 ring-amber-400 shadow-sm'
-                        : 'border-gray-200 bg-white hover:border-amber-300 hover:shadow-xs'
-                    }`}
+                    className={`p-3 rounded-xl border cursor-pointer transition-all flex flex-col justify-between ${isSelected
+                      ? 'border-amber-500 bg-amber-50/70 ring-2 ring-amber-400 shadow-sm'
+                      : 'border-gray-200 bg-white hover:border-amber-300 hover:shadow-xs'
+                      }`}
                   >
                     <div>
                       <div className="flex items-start justify-between gap-1">
@@ -1747,9 +1765,8 @@ export default function ManualBookingForm({
                             <Icon name="PencilSquareIcon" size={11} />
                           </button>
                           <div
-                            className={`w-4 h-4 rounded-full border flex-shrink-0 flex items-center justify-center ${
-                              isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
-                            }`}
+                            className={`w-4 h-4 rounded-full border flex-shrink-0 flex items-center justify-center ${isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
+                              }`}
                           >
                             {isSelected && <Icon name="CheckIcon" size={10} />}
                           </div>
@@ -2320,13 +2337,12 @@ export default function ManualBookingForm({
                   key={tab.id}
                   type="button"
                   onClick={() => setMenuTab(tab.id as any)}
-                  className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all ${
-                    menuTab === tab.id
-                      ? 'text-white shadow-md'
-                      : tab.id === 'extra_menu'
+                  className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold transition-all ${menuTab === tab.id
+                    ? 'text-white shadow-md'
+                    : tab.id === 'extra_menu'
                       ? 'text-teal-700 hover:bg-teal-50 border border-teal-200 bg-teal-50/40'
                       : 'text-gray-600 hover:bg-gray-100'
-                  }`}
+                    }`}
                   style={
                     menuTab === tab.id
                       ? { background: 'linear-gradient(135deg, #C8860A, #F0A830)' }
@@ -2529,24 +2545,24 @@ export default function ManualBookingForm({
                     {((packagePriceOverride !== null && packagePriceOverride !== defaultPackagePricePerPerson) ||
                       (kidsPriceOverride !== null && kidsPriceOverride !== defaultKidsPrice) ||
                       (kidsUnder4PriceOverride !== null && Number(kidsUnder4PriceOverride) !== 0)) && (
-                      <div className="text-[11px] text-amber-900 font-medium bg-white/80 p-2.5 rounded-xl border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                        <span>
-                          🏷️ <strong>Custom Price Active:</strong>
-                          {packagePriceOverride !== null && packagePriceOverride !== defaultPackagePricePerPerson && (
-                            <span> Adult: £{packagePriceOverride}/person</span>
-                          )}
-                          {kidsPriceOverride !== null && kidsPriceOverride !== defaultKidsPrice && (
-                            <span> · Kids (4–10): £{kidsPriceOverride}/kid</span>
-                          )}
-                          {kidsUnder4PriceOverride !== null && Number(kidsUnder4PriceOverride) !== 0 && (
-                            <span> · Under 4: £{kidsUnder4PriceOverride}/infant</span>
-                          )}
-                        </span>
-                        <span className="italic text-gray-500 truncate max-w-xs">
-                          {packagePriceOverrideReason || kidsPriceOverrideReason || kidsUnder4PriceOverrideReason || 'Custom rate agreed'}
-                        </span>
-                      </div>
-                    )}
+                        <div className="text-[11px] text-amber-900 font-medium bg-white/80 p-2.5 rounded-xl border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <span>
+                            🏷️ <strong>Custom Price Active:</strong>
+                            {packagePriceOverride !== null && packagePriceOverride !== defaultPackagePricePerPerson && (
+                              <span> Adult: £{packagePriceOverride}/person</span>
+                            )}
+                            {kidsPriceOverride !== null && kidsPriceOverride !== defaultKidsPrice && (
+                              <span> · Kids (4–10): £{kidsPriceOverride}/kid</span>
+                            )}
+                            {kidsUnder4PriceOverride !== null && Number(kidsUnder4PriceOverride) !== 0 && (
+                              <span> · Under 4: £{kidsUnder4PriceOverride}/infant</span>
+                            )}
+                          </span>
+                          <span className="italic text-gray-500 truncate max-w-xs">
+                            {packagePriceOverrideReason || kidsPriceOverrideReason || kidsUnder4PriceOverrideReason || 'Custom rate agreed'}
+                          </span>
+                        </div>
+                      )}
                   </div>
                 ) : (
                   <div className="p-4 bg-gray-50 border border-gray-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-gray-600">
@@ -2574,11 +2590,10 @@ export default function ManualBookingForm({
                             setPackagePriceOverrideReason('');
                           }
                         }}
-                        className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                          isSelected
-                            ? 'border-amber-500 bg-amber-50/40 ring-2 ring-amber-400 shadow-md'
-                            : 'border-gray-200 bg-white hover:border-amber-300 hover:shadow-sm'
-                        }`}
+                        className={`p-4 rounded-xl border cursor-pointer transition-all ${isSelected
+                          ? 'border-amber-500 bg-amber-50/40 ring-2 ring-amber-400 shadow-md'
+                          : 'border-gray-200 bg-white hover:border-amber-300 hover:shadow-sm'
+                          }`}
                       >
                         <div className="flex items-start justify-between">
                           <div>
@@ -2626,9 +2641,8 @@ export default function ManualBookingForm({
                               Edit
                             </button>
                             <div
-                              className={`w-5 h-5 rounded-full border flex items-center justify-center ${
-                                isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
-                              }`}
+                              className={`w-5 h-5 rounded-full border flex items-center justify-center ${isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
+                                }`}
                             >
                               {isSelected && <Icon name="CheckIcon" size={12} />}
                             </div>
@@ -2673,11 +2687,10 @@ export default function ManualBookingForm({
                         setSelectedPackageId('custom');
                       }
                     }}
-                    className={`p-4 rounded-xl border cursor-pointer transition-all ${
-                      selectedPackageId === 'custom'
-                        ? 'border-amber-500 bg-amber-50/40 ring-2 ring-amber-400 shadow-md'
-                        : 'border-gray-200 bg-white hover:border-amber-300'
-                    }`}
+                    className={`p-4 rounded-xl border cursor-pointer transition-all ${selectedPackageId === 'custom'
+                      ? 'border-amber-500 bg-amber-50/40 ring-2 ring-amber-400 shadow-md'
+                      : 'border-gray-200 bg-white hover:border-amber-300'
+                      }`}
                   >
                     <div className="flex items-start justify-between">
                       <div>
@@ -2685,9 +2698,8 @@ export default function ManualBookingForm({
                         <div className="text-xs text-gray-500 mt-0.5">Specify bespoke per-person rate</div>
                       </div>
                       <div
-                        className={`w-5 h-5 rounded-full border flex items-center justify-center ${
-                          selectedPackageId === 'custom' ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
-                        }`}
+                        className={`w-5 h-5 rounded-full border flex items-center justify-center ${selectedPackageId === 'custom' ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
+                          }`}
                       >
                         {selectedPackageId === 'custom' && <Icon name="CheckIcon" size={12} />}
                       </div>
@@ -2909,9 +2921,8 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={item.name}
-                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${
-                            isChecked ? 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                          }`}
+                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${isChecked ? 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
                         >
                           <label className="flex items-center justify-between cursor-pointer">
                             <div className="flex items-center gap-2">
@@ -2986,9 +2997,8 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={item.name}
-                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${
-                            isChecked ? 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                          }`}
+                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${isChecked ? 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
                         >
                           <label className="flex items-center justify-between cursor-pointer">
                             <div className="flex items-center gap-2">
@@ -3063,9 +3073,8 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={item.name}
-                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${
-                            isChecked ? 'bg-purple-50 border-purple-300 text-purple-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                          }`}
+                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${isChecked ? 'bg-purple-50 border-purple-300 text-purple-950 font-medium' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
                         >
                           <label className="flex items-center justify-between cursor-pointer">
                             <div className="flex items-center gap-2">
@@ -3162,11 +3171,10 @@ export default function ManualBookingForm({
                 </div>
 
                 {/* Active Status Banner */}
-                <div className={`p-3.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
-                  selectedHallOption === null
-                    ? 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
-                    : 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium'
-                }`}>
+                <div className={`p-3.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${selectedHallOption === null
+                  ? 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50/80 border-amber-300 text-amber-950 font-medium'
+                  }`}>
                   <div className="flex items-center gap-2">
                     <Icon name={selectedHallOption === null ? 'CheckCircleIcon' : 'BuildingOfficeIcon'} size={18} className={selectedHallOption === null ? 'text-emerald-600' : 'text-[#C8860A]'} />
                     <span>
@@ -3187,9 +3195,8 @@ export default function ManualBookingForm({
                 {/* Default Choice: None / Offsite Catering */}
                 <div className="space-y-2.5">
                   <label
-                    className={`flex items-center justify-between p-3.5 rounded-xl border text-xs cursor-pointer transition-colors ${
-                      selectedHallOption === null ? 'bg-amber-50/70 border-amber-400 text-amber-900 font-bold ring-1 ring-amber-300' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                    }`}
+                    className={`flex items-center justify-between p-3.5 rounded-xl border text-xs cursor-pointer transition-colors ${selectedHallOption === null ? 'bg-amber-50/70 border-amber-400 text-amber-900 font-bold ring-1 ring-amber-300' : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      }`}
                   >
                     <div className="flex items-center gap-2.5">
                       <input
@@ -3221,9 +3228,8 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={`${hall.day}-${hall.note}`}
-                          className={`rounded-xl border text-xs transition-colors ${
-                            isSelected ? 'bg-amber-50/60 border-amber-400 shadow-xs ring-1 ring-amber-300' : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
-                          }`}
+                          className={`rounded-xl border text-xs transition-colors ${isSelected ? 'bg-amber-50/60 border-amber-400 shadow-xs ring-1 ring-amber-300' : 'bg-white border-gray-200 text-gray-700 hover:border-gray-300'
+                            }`}
                         >
                           <label className="flex items-center justify-between p-3.5 cursor-pointer">
                             <div className="flex items-center gap-2.5">
@@ -3368,9 +3374,8 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={`${dh.day}-${dh.session}`}
-                          className={`p-3.5 rounded-xl border text-xs transition-colors space-y-2 ${
-                            isSelected ? 'bg-amber-50/70 border-amber-400 ring-1 ring-amber-300' : 'bg-white border-gray-200 hover:border-gray-300'
-                          }`}
+                          className={`p-3.5 rounded-xl border text-xs transition-colors space-y-2 ${isSelected ? 'bg-amber-50/70 border-amber-400 ring-1 ring-amber-300' : 'bg-white border-gray-200 hover:border-gray-300'
+                            }`}
                         >
                           <div className="flex items-center justify-between">
                             <div>
@@ -3822,116 +3827,116 @@ export default function ManualBookingForm({
                 selectedSundries.length > 0 ||
                 selectedDesserts.length > 0 ||
                 selectedLiveCounters.length > 0) && (
-                <div className="pt-2.5 border-t border-gray-100 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-gray-700 uppercase tracking-wide">
-                      Selected Dishes ({selectedVegStarters.length + selectedNonVegStarters.length + selectedVegMains.length + selectedNonVegMains.length + selectedSundries.length + selectedDesserts.length})
-                    </span>
-                    <span className="text-[10px] text-gray-400 font-medium">Click × to remove</span>
-                  </div>
-                  <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto pr-0.5">
-                    {selectedVegStarters.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🥗 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedVegStarters, setSelectedVegStarters, d)}
-                          className="text-emerald-500 hover:text-emerald-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
+                  <div className="pt-2.5 border-t border-gray-100 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-gray-700 uppercase tracking-wide">
+                        Selected Dishes ({selectedVegStarters.length + selectedNonVegStarters.length + selectedVegMains.length + selectedNonVegMains.length + selectedSundries.length + selectedDesserts.length})
                       </span>
-                    ))}
-                    {selectedNonVegStarters.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-red-50 text-red-800 border border-red-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🍗 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedNonVegStarters, setSelectedNonVegStarters, d)}
-                          className="text-red-500 hover:text-red-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                    {selectedVegMains.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🍛 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedVegMains, setSelectedVegMains, d)}
-                          className="text-emerald-500 hover:text-emerald-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                    {selectedNonVegMains.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-red-50 text-red-800 border border-red-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🍖 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedNonVegMains, setSelectedNonVegMains, d)}
-                          className="text-red-500 hover:text-red-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                    {selectedSundries.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🍞 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedSundries, setSelectedSundries, d)}
-                          className="text-amber-500 hover:text-amber-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                    {selectedDesserts.map((d) => (
-                      <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-fuchsia-50 text-fuchsia-800 border border-fuchsia-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🍮 {d}</span>
-                        <button
-                          type="button"
-                          onClick={() => toggleItem(selectedDesserts, setSelectedDesserts, d)}
-                          className="text-fuchsia-600 hover:text-fuchsia-950 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                    {selectedLiveCounters.map((lc) => (
-                      <span key={lc.name} className="inline-flex items-center gap-1 text-[10px] bg-blue-50 text-blue-900 border border-blue-200 px-1.5 py-0.5 rounded font-medium">
-                        <span>🎪 {lc.name} (£{lc.price})</span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedLiveCounters((prev) => prev.filter((l) => l.name !== lc.name))}
-                          className="text-blue-500 hover:text-blue-900 font-bold ml-0.5"
-                          title="Remove item"
-                        >×</button>
-                      </span>
-                    ))}
-                  </div>
+                      <span className="text-[10px] text-gray-400 font-medium">Click × to remove</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto pr-0.5">
+                      {selectedVegStarters.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🥗 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedVegStarters, setSelectedVegStarters, d)}
+                            className="text-emerald-500 hover:text-emerald-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedNonVegStarters.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-red-50 text-red-800 border border-red-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🍗 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedNonVegStarters, setSelectedNonVegStarters, d)}
+                            className="text-red-500 hover:text-red-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedVegMains.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🍛 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedVegMains, setSelectedVegMains, d)}
+                            className="text-emerald-500 hover:text-emerald-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedNonVegMains.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-red-50 text-red-800 border border-red-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🍖 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedNonVegMains, setSelectedNonVegMains, d)}
+                            className="text-red-500 hover:text-red-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedSundries.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🍞 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedSundries, setSelectedSundries, d)}
+                            className="text-amber-500 hover:text-amber-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedDesserts.map((d) => (
+                        <span key={d} className="inline-flex items-center gap-1 text-[10px] bg-fuchsia-50 text-fuchsia-800 border border-fuchsia-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🍮 {d}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleItem(selectedDesserts, setSelectedDesserts, d)}
+                            className="text-fuchsia-600 hover:text-fuchsia-950 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                      {selectedLiveCounters.map((lc) => (
+                        <span key={lc.name} className="inline-flex items-center gap-1 text-[10px] bg-blue-50 text-blue-900 border border-blue-200 px-1.5 py-0.5 rounded font-medium">
+                          <span>🎪 {lc.name} (£{lc.price})</span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedLiveCounters((prev) => prev.filter((l) => l.name !== lc.name))}
+                            className="text-blue-500 hover:text-blue-900 font-bold ml-0.5"
+                            title="Remove item"
+                          >×</button>
+                        </span>
+                      ))}
+                    </div>
 
-                  {/* Immediate Chef Menu Actions right under Selected Dishes */}
-                  <div className="pt-2 border-t border-gray-100 flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleGenerateCurrentChefPDF}
-                      className="flex-1 flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-[11px] font-bold text-gray-800 bg-amber-50 hover:bg-amber-100/80 border border-amber-200 transition-colors shadow-2xs"
-                      title="Generate professional Chef Menu PDF sheet with alignment and checklist"
-                    >
-                      <Icon name="PrinterIcon" size={13} className="text-[#C8860A]" />
-                      <span>Print / PDF for Chef</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleOpenCurrentChefWhatsApp}
-                      className="flex items-center justify-center gap-1 py-2 px-2.5 rounded-lg text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition-colors shadow-2xs"
-                      title="Send complete menu checklist to Chef via WhatsApp"
-                    >
-                      <Icon name="ChatBubbleLeftRightIcon" size={13} />
-                      <span>WhatsApp Chef</span>
-                    </button>
+                    {/* Immediate Chef Menu Actions right under Selected Dishes */}
+                    <div className="pt-2 border-t border-gray-100 flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleGenerateCurrentChefPDF}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-[11px] font-bold text-gray-800 bg-amber-50 hover:bg-amber-100/80 border border-amber-200 transition-colors shadow-2xs"
+                        title="Generate professional Chef Menu PDF sheet with alignment and checklist"
+                      >
+                        <Icon name="PrinterIcon" size={13} className="text-[#C8860A]" />
+                        <span>Print / PDF for Chef</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenCurrentChefWhatsApp}
+                        className="flex items-center justify-center gap-1 py-2 px-2.5 rounded-lg text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 transition-colors shadow-2xs"
+                        title="Send complete menu checklist to Chef via WhatsApp"
+                      >
+                        <Icon name="ChatBubbleLeftRightIcon" size={13} />
+                        <span>WhatsApp Chef</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
               {/* Running Subtotal */}
               <div className="pt-3 border-t border-gray-200">
@@ -4045,11 +4050,10 @@ export default function ManualBookingForm({
                       return (
                         <div
                           key={charge.id}
-                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${
-                            isApplied
-                              ? 'bg-amber-50/70 border-amber-400 text-amber-950 font-medium shadow-xs'
-                              : 'bg-gray-50/60 border-gray-200 text-gray-700 hover:bg-gray-100/60'
-                          }`}
+                          className={`p-3 rounded-xl border text-xs transition-colors space-y-2 ${isApplied
+                            ? 'bg-amber-50/70 border-amber-400 text-amber-950 font-medium shadow-xs'
+                            : 'bg-gray-50/60 border-gray-200 text-gray-700 hover:bg-gray-100/60'
+                            }`}
                         >
                           <label className="flex items-center justify-between cursor-pointer">
                             <div className="flex items-center gap-2">
@@ -4340,18 +4344,16 @@ export default function ManualBookingForm({
                           }
                         }
                       }}
-                      className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
-                        isSelected
-                          ? 'border-amber-500 bg-amber-50/50 ring-2 ring-amber-400 shadow-sm'
-                          : 'border-gray-200 bg-gray-50/40 hover:bg-gray-100/60'
-                      }`}
+                      className={`p-3.5 rounded-xl border cursor-pointer transition-all ${isSelected
+                        ? 'border-amber-500 bg-amber-50/50 ring-2 ring-amber-400 shadow-sm'
+                        : 'border-gray-200 bg-gray-50/40 hover:bg-gray-100/60'
+                        }`}
                     >
                       <div className="flex items-center justify-between mb-1">
                         <span className="font-bold text-xs text-gray-900">{opt.title}</span>
                         <div
-                          className={`w-4 h-4 rounded-full border flex items-center justify-center ${
-                            isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
-                          }`}
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center ${isSelected ? 'border-amber-600 bg-amber-600 text-white' : 'border-gray-300'
+                            }`}
                         >
                           {isSelected && <Icon name="CheckIcon" size={10} />}
                         </div>
@@ -4367,13 +4369,12 @@ export default function ManualBookingForm({
 
               {/* Advance Amount Customization (if choice is advance) */}
               {paymentChoice === 'advance' && (
-                <div className={`border rounded-xl p-4 space-y-3 transition-colors ${
-                  isDepositOverLimit
-                    ? 'bg-red-50/60 border-red-300 ring-1 ring-red-300'
-                    : isDepositUnderLimit
+                <div className={`border rounded-xl p-4 space-y-3 transition-colors ${isDepositOverLimit
+                  ? 'bg-red-50/60 border-red-300 ring-1 ring-red-300'
+                  : isDepositUnderLimit
                     ? 'bg-amber-50/50 border-amber-300 ring-1 ring-amber-300'
                     : 'bg-amber-50/50 border-amber-200/80'
-                }`}>
+                  }`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
                       <Icon name="BanknotesIcon" size={15} className="text-[#C8860A]" />
@@ -4394,11 +4395,10 @@ export default function ManualBookingForm({
                         value={customDepositAmount}
                         onChange={(e) => setCustomDepositAmount(e.target.value)}
                         placeholder="e.g. 500"
-                        className={`w-full pl-8 pr-3 py-2 border rounded-xl text-sm font-bold text-gray-900 bg-white focus:outline-none focus:ring-2 ${
-                          isDepositOverLimit
-                            ? 'border-red-400 focus:ring-red-200 text-red-900'
-                            : 'border-amber-300 focus:ring-amber-200'
-                        }`}
+                        className={`w-full pl-8 pr-3 py-2 border rounded-xl text-sm font-bold text-gray-900 bg-white focus:outline-none focus:ring-2 ${isDepositOverLimit
+                          ? 'border-red-400 focus:ring-red-200 text-red-900'
+                          : 'border-amber-300 focus:ring-amber-200'
+                          }`}
                       />
                     </div>
                     <div className="text-xs text-gray-700 bg-white/90 px-3.5 py-2 rounded-xl border border-amber-200/70 shadow-2xs">
@@ -4475,11 +4475,10 @@ export default function ManualBookingForm({
                           key={pm.value}
                           type="button"
                           onClick={() => setPaymentMethod(pm.value as any)}
-                          className={`flex items-center justify-center gap-2 p-2.5 rounded-xl border text-xs font-semibold transition-all ${
-                            isSelected
-                              ? 'border-amber-500 bg-amber-50 text-amber-900 shadow-xs'
-                              : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
-                          }`}
+                          className={`flex items-center justify-center gap-2 p-2.5 rounded-xl border text-xs font-semibold transition-all ${isSelected
+                            ? 'border-amber-500 bg-amber-50 text-amber-900 shadow-xs'
+                            : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
+                            }`}
                         >
                           <Icon name={pm.icon} size={15} />
                           <span>{pm.label}</span>
@@ -4745,9 +4744,8 @@ export default function ManualBookingForm({
                   type="button"
                   disabled={isSubmitting || isAdvanceDepositInvalid}
                   onClick={handlePlaceOrder}
-                  className={`w-full text-white font-bold py-3.5 rounded-xl text-sm shadow-lg hover:shadow-xl transition-all active:scale-95 flex items-center justify-center gap-2 ${
-                    isAdvanceDepositInvalid ? 'opacity-50 cursor-not-allowed' : 'disabled:opacity-50'
-                  }`}
+                  className={`w-full text-white font-bold py-3.5 rounded-xl text-sm shadow-lg hover:shadow-xl transition-all active:scale-95 flex items-center justify-center gap-2 ${isAdvanceDepositInvalid ? 'opacity-50 cursor-not-allowed' : 'disabled:opacity-50'
+                    }`}
                   style={{ background: 'linear-gradient(135deg, #C8860A, #F0A830)' }}
                 >
                   <Icon name="CheckCircleIcon" size={18} />
@@ -4755,8 +4753,8 @@ export default function ManualBookingForm({
                     {isSubmitting
                       ? 'Placing Order...'
                       : isDepositOverLimit
-                      ? 'Advance Exceeds Total'
-                      : 'Place & Confirm Booking'}
+                        ? 'Advance Exceeds Total'
+                        : 'Place & Confirm Booking'}
                   </span>
                 </button>
 
@@ -4784,11 +4782,10 @@ export default function ManualBookingForm({
           </div>
 
           <div>
-            <span className={`text-xs font-bold uppercase tracking-widest px-3 py-1 rounded-full border ${
-              createdBooking.status === 'completed' || createdBooking.finalPaymentPaid
-                ? 'text-emerald-800 bg-emerald-100/70 border-emerald-300'
-                : 'text-emerald-700 bg-emerald-50 border-emerald-200'
-            }`}>
+            <span className={`text-xs font-bold uppercase tracking-widest px-3 py-1 rounded-full border ${createdBooking.status === 'completed' || createdBooking.finalPaymentPaid
+              ? 'text-emerald-800 bg-emerald-100/70 border-emerald-300'
+              : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+              }`}>
               {createdBooking.status === 'completed' || createdBooking.finalPaymentPaid
                 ? 'Order Closed & Completed in Full ✅'
                 : 'Booking Confirmed & Added to Calendar'}
@@ -5187,17 +5184,17 @@ export default function ManualBookingForm({
                       prev.map((p) =>
                         p.id === editingPackageModal.id
                           ? {
-                              ...p,
-                              name,
-                              pricePerPerson: price,
-                              kidsPrice: kidsPrice || (p as any).kidsPrice,
-                              tag: packageForm.tag.trim(),
-                              guestLabel: packageForm.guestLabel.trim(),
-                              starters: { veg: packageForm.vegStarters, nonVeg: packageForm.nonVegStarters },
-                              mains: { veg: packageForm.vegMains, nonVeg: packageForm.nonVegMains },
-                              desserts: packageForm.desserts.split(',').map((s) => s.trim()).filter(Boolean),
-                              drinks: packageForm.drinks.split(',').map((s) => s.trim()).filter(Boolean),
-                            }
+                            ...p,
+                            name,
+                            pricePerPerson: price,
+                            kidsPrice: kidsPrice || (p as any).kidsPrice,
+                            tag: packageForm.tag.trim(),
+                            guestLabel: packageForm.guestLabel.trim(),
+                            starters: { veg: packageForm.vegStarters, nonVeg: packageForm.nonVegStarters },
+                            mains: { veg: packageForm.vegMains, nonVeg: packageForm.nonVegMains },
+                            desserts: packageForm.desserts.split(',').map((s) => s.trim()).filter(Boolean),
+                            drinks: packageForm.drinks.split(',').map((s) => s.trim()).filter(Boolean),
+                          }
                           : p
                       )
                     );
@@ -5237,11 +5234,10 @@ export default function ManualBookingForm({
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
           <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-sm border border-gray-100 flex flex-col items-center text-center animate-scale-up">
             <div
-              className={`w-14 h-14 rounded-full flex items-center justify-center mb-4 ${
-                centerModal.type === 'success'
-                  ? 'bg-emerald-50 text-emerald-600'
-                  : 'bg-rose-50 text-rose-600'
-              }`}
+              className={`w-14 h-14 rounded-full flex items-center justify-center mb-4 ${centerModal.type === 'success'
+                ? 'bg-emerald-50 text-emerald-600'
+                : 'bg-rose-50 text-rose-600'
+                }`}
             >
               <Icon
                 name={centerModal.type === 'success' ? 'CheckIcon' : 'ExclamationTriangleIcon'}

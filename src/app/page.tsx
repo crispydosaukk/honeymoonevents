@@ -20,6 +20,7 @@ import {
   DRY_HIRE_PRICES as DEFAULT_DRY_HIRE_PRICES,
 } from '@/app/data/menuData';
 import { onSnapshot, doc } from 'firebase/firestore';
+import { logActivity } from '@/utils/activityLogger';
 import {
   COUNTRY_CODES,
   validatePhoneNumber,
@@ -211,7 +212,7 @@ export default function HomePage() {
         securityDeposit = drySession?.securityDeposit ?? 500;
       }
       const deposit = pricingDetails.depositPercentage;
-      await addDoc(collection(db, 'booking_requests'), {
+      const createdDocRef = await addDoc(collection(db, 'booking_requests'), {
         name: bookingForm.name,
         email: bookingForm.email,
         phone: fullPhone,
@@ -229,6 +230,19 @@ export default function HomePage() {
         securityDepositRefunded: false,
         extraCharges: [],
         createdAt: new Date().toISOString()
+      });
+      await logActivity({
+        actor: {
+          name: bookingForm.name || 'Website Visitor',
+          email: bookingForm.email || 'N/A',
+          role: 'Customer (Website)',
+        },
+        category: 'enquiry',
+        action: 'New Website Enquiry Submitted',
+        description: `New enquiry from ${bookingForm.name} for ${bookingForm.eventType} on ${bookingForm.date} (${guestCount} guests, Package: ${bookingForm.selectedPackage || 'Not Selected'})`,
+        bookingId: createdDocRef.id,
+        customerName: bookingForm.name,
+        newValue: 'new_enquiry',
       });
       setSubmitted(true);
       setPhoneError('');

@@ -4,6 +4,7 @@ import React, { useState, useEffect } from 'react';
 import Icon from '@/components/ui/AppIcon';
 import { db } from '@/lib/firebase';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { logActivity, ActivityActor } from '@/utils/activityLogger';
 
 export interface ConfiguredExtraCharge {
   id: string;
@@ -47,9 +48,10 @@ export const DEFAULT_CONFIGURED_CHARGES: ConfiguredExtraCharge[] = [
 
 interface ExtraChargesSettingsProps {
   onChargesUpdated?: (charges: ConfiguredExtraCharge[]) => void;
+  currentUser?: ActivityActor | null;
 }
 
-export default function ExtraChargesSettings({ onChargesUpdated }: ExtraChargesSettingsProps) {
+export default function ExtraChargesSettings({ onChargesUpdated, currentUser }: ExtraChargesSettingsProps) {
   const [charges, setCharges] = useState<ConfiguredExtraCharge[]>(DEFAULT_CONFIGURED_CHARGES);
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -156,6 +158,13 @@ export default function ExtraChargesSettings({ onChargesUpdated }: ExtraChargesS
 
     // Persist to Firestore
     await persistCharges(updatedList);
+    await logActivity({
+      actor: currentUser,
+      category: 'system_settings',
+      action: editingId ? 'Updated Extra Charge Rule' : 'Added Extra Charge Rule',
+      description: `${editingId ? 'Updated' : 'Added'} extra charge "${formLabel.trim()}" (${formType === 'percentage' ? `${parsedAmount}%` : `£${parsedAmount}`})`,
+      newValue: `${formLabel.trim()}: ${formType === 'percentage' ? `${parsedAmount}%` : `£${parsedAmount}`}`,
+    });
   };
 
   const handleDelete = (id: string) => {
@@ -164,18 +173,35 @@ export default function ExtraChargesSettings({ onChargesUpdated }: ExtraChargesS
 
   const confirmDelete = async () => {
     if (!deleteConfirmId) return;
+    const targetCharge = charges.find((c) => c.id === deleteConfirmId);
     const updatedList = charges.filter((c) => c.id !== deleteConfirmId);
     setCharges(updatedList);
     setDeleteConfirmId(null);
     await persistCharges(updatedList);
+    await logActivity({
+      actor: currentUser,
+      category: 'system_settings',
+      action: 'Deleted Extra Charge Rule',
+      description: `Deleted extra charge rule "${targetCharge?.label || deleteConfirmId}"`,
+      previousValue: targetCharge?.label,
+    });
   };
 
   const handleToggleDefault = async (id: string) => {
+    const targetCharge = charges.find((c) => c.id === id);
     const updatedList = charges.map((c) =>
       c.id === id ? { ...c, isDefault: !c.isDefault } : c
     );
     setCharges(updatedList);
     await persistCharges(updatedList);
+    await logActivity({
+      actor: currentUser,
+      category: 'system_settings',
+      action: 'Toggled Default Extra Charge',
+      description: `${!targetCharge?.isDefault ? 'Enabled' : 'Disabled'} default apply for "${targetCharge?.label || id}"`,
+      previousValue: targetCharge?.isDefault ? 'Default' : 'Optional',
+      newValue: !targetCharge?.isDefault ? 'Default' : 'Optional',
+    });
   };
 
   const persistCharges = async (listToSave: ConfiguredExtraCharge[]) => {
